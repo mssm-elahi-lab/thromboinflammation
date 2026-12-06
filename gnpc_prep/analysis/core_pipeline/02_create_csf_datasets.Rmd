@@ -1,0 +1,234 @@
+---
+title: "GNPC Step 2: Extract CSF and Matched Plasma"
+author: "Jonah Nadelmann Keller"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Overview
+
+**Purpose:** Extract CSF samples and identify matched CSF-Plasma pairs.
+
+**Input:** `step1_processed_data/checkpoint_pre_correction.rds`
+
+**Output:** `step2_csf_extraction/matched_pairs_table.rds`
+
+---
+
+# Load Data
+
+```{r load-libraries}
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+
+temp_dir <- "../../data/temp_processing"
+```
+
+```{r load-checkpoint}
+checkpoint_file <- file.path(temp_dir, "step1_processed_data/checkpoint_pre_correction.rds")
+checkpoint <- readRDS(checkpoint_file)
+
+# Extract CSF and plasma data
+expr_csf <- checkpoint$expr_soma_csf
+meta_csf <- checkpoint$meta_soma_csf
+expr_plasma <- checkpoint$expr_soma_edta
+meta_plasma <- checkpoint$meta_soma_edta
+
+# Remove technical samples
+meta_csf <- meta_csf %>% filter(sample_type == "Sample")
+meta_plasma <- meta_plasma %>% filter(sample_type == "Sample")
+expr_csf <- expr_csf[meta_csf$sample_id, ]
+expr_plasma <- expr_plasma[meta_plasma$sample_id, ]
+```
+
+**Loaded:**
+
+- CSF samples: **`r nrow(expr_csf)`**
+- Plasma samples: **`r nrow(expr_plasma)`**
+
+---
+
+# Identify Matched CSF-Plasma Pairs
+
+Samples from the same patient at the same visit.
+
+```{r find-matched-pairs}
+# Create patient-visit keys
+meta_csf <- meta_csf %>%
+  mutate(patient_visit = paste(patient_id, visit, sep = "_"))
+
+meta_plasma <- meta_plasma %>%
+  mutate(patient_visit = paste(patient_id, visit, sep = "_"))
+
+# Find matched pairs
+matched_keys <- intersect(meta_csf$patient_visit, meta_plasma$patient_visit)
+
+# Create matched pairs table
+matched_pairs <- data.frame(
+  patient_visit = matched_keys
+) %>%
+  left_join(
+    meta_csf %>% select(patient_visit, sample_id_csf = sample_id, patient_id, visit),
+    by = "patient_visit"
+  ) %>%
+  left_join(
+    meta_plasma %>% select(patient_visit, sample_id_plasma = sample_id),
+    by = "patient_visit"
+  ) %>%
+  select(patient_id, visit, sample_id_csf, sample_id_plasma)
+```
+
+**Matched pairs found:** **`r nrow(matched_pairs)`**
+
+**Unique patients with matched pairs:** **`r n_distinct(matched_pairs$patient_id)`**
+
+```{r matched-summary}
+# Patients with multiple matched visits
+multi_visit_patients <- matched_pairs %>%
+  group_by(patient_id) %>%
+  summarize(n_visits = n(), .groups = "drop") %>%
+  filter(n_visits > 1)
+
+kable(
+  data.frame(
+    Metric = c("Total matched pairs", "Unique patients", "Patients with >1 matched visit"),
+    Value = c(nrow(matched_pairs), n_distinct(matched_pairs$patient_id), nrow(multi_visit_patients))
+  ),
+  caption = "Matched CSF-Plasma Summary"
+) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Create CSF to Plasma Ratio Dataset
+
+For matched CSF-Plasma pairs, calculate the ratio of protein expression (CSF/Plasma).
+
+```{r create-csf-plasma-ratios}
+# Get common proteins between CSF and Plasma
+common_proteins <- intersect(colnames(expr_csf), colnames(expr_plasma))
+
+## Create ratio expression matrix
+ratio_expr <- matrix(NA, nrow = nrow(matched_pairs), ncol = length(common_proteins))
+rownames(ratio_expr) <- matched_pairs$sample_id_csf  # Use CSF sample_id as identifier
+colnames(ratio_expr) <- common_proteins
+
+# Calculate ratios for each matched pair
+for (i in seq_len(nrow(matched_pairs))) {
+  csf_id <- matched_pairs$sample_id_csf[i]
+  plasma_id <- matched_pairs$sample_id_plasma[i]
+  
+  # Get expression values
+  csf_vals <- expr_csf[csf_id, common_proteins]
+  plasma_vals <- expr_plasma[plasma_id, common_proteins]
+  
+  # Calculate ratio (CSF / Plasma)
+  # Handle zeros and negative values appropriately
+  ratio_expr[i, ] <- as.numeric(csf_vals) / as.numeric(plasma_vals)
+}
+
+# Convert to data frame
+ratio_expr <- as.data.frame(ratio_expr)
+
+# Create metadata for ratio dataset (use CSF metadata as base)
+ratio_meta <- meta_csf %>%
+  filter(sample_id %in% matched_pairs$sample_id_csf) %>%
+  left_join(
+    matched_pairs %>% select(sample_id_csf, sample_id_plasma),
+    by = c("sample_id" = "sample_id_csf")
+  ) %>%
+  mutate(
+    dataset_type = "CSF_Plasma_Ratio",
+    csf_sample_id = sample_id,
+    plasma_sample_id = sample_id_plasma
+  )
+
+# Align metadata with expression matrix
+ratio_meta <- ratio_meta %>%
+  arrange(match(sample_id, rownames(ratio_expr)))
+
+# Verify alignment
+if (!all(ratio_meta$sample_id == rownames(ratio_expr))) {
+  stop("Metadata and expression matrix are not aligned!")
+}
+```
+
+**CSF/Plasma Ratio Dataset:**
+
+- **Matched pairs:** `r nrow(ratio_expr)`
+- **Common proteins:** `r ncol(ratio_expr)`
+- **Unique patients:** `r n_distinct(ratio_meta$patient_id)`
+
+### Ratio Distribution Summary
+
+```{r ratio-summary}
+# Calculate summary statistics for ratios
+ratio_summary <- data.frame(
+  Metric = c("Mean Ratio", "Median Ratio", "Min Ratio", "Max Ratio", 
+             "% Infinite", "% Zero"),
+  Value = c(
+    mean(as.matrix(ratio_expr), na.rm = TRUE),
+    median(as.matrix(ratio_expr), na.rm = TRUE),
+    min(as.matrix(ratio_expr), na.rm = TRUE),
+    max(as.matrix(ratio_expr[is.finite(as.matrix(ratio_expr))]), na.rm = TRUE),
+    100 * mean(is.infinite(as.matrix(ratio_expr)), na.rm = TRUE),
+    100 * mean(as.matrix(ratio_expr) == 0, na.rm = TRUE)
+  )
+)
+
+kable(ratio_summary, digits = 3) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+---
+
+# Save Output
+
+```{r save-output}
+output_dir <- file.path(temp_dir, "step2_csf_extraction")
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Save matched pairs table
+saveRDS(matched_pairs, file.path(output_dir, "matched_pairs_table.rds"))
+
+# Save CSF/Plasma ratio dataset
+saveRDS(
+  list(
+    expr = ratio_expr,
+    meta = ratio_meta,
+    common_proteins = common_proteins
+  ),
+  file.path(output_dir, "csf_plasma_ratio_dataset.rds")
+)
+```
+
+**Saved to:** 
+
+- `step2_csf_extraction/matched_pairs_table.rds`
+- `step2_csf_extraction/csf_plasma_ratio_dataset.rds`
+
+---
+
+# Next Steps
+
+1. **Step 3:** Apply batch correction (`03_batch_correction.Rmd`)
+2. **Step 4:** Organize final datasets (`04_organize_datasets.Rmd`)
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```

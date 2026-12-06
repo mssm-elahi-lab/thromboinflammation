@@ -1,0 +1,1282 @@
+---
+title: "GNPC Data Processing Pipeline - Multi-Matrix Analysis"
+author: "Jonah Nadelmann Keller"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    highlight: tango
+    fig_width: 10
+    fig_height: 6
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = 'center',
+  cache = FALSE
+)
+```
+
+# Overview
+
+This R Markdown document processes the GNPC study data accounting for:
+
+1. **Multiple sample matrices**: EDTA Plasma, Citrate Plasma, Serum, CSF
+2. **Technical samples**: Calibrator, Buffer, QC samples for quality control
+3. **Longitudinal data**: Multiple visits per patient
+4. **Multi-site data**: Contributor/site effects requiring harmonization
+5. **Multiple assay types**: Somalogic proteomics and Mass Spectrometry
+
+## Output Structure
+
+- **Core metadata matrix**: Patient-level and visit-level clinical/demographic data
+- **Separate expression matrices** for each assay × sample matrix combination:
+  - Somalogic EDTA Plasma
+  - Somalogic Citrate Plasma
+  - Somalogic Serum
+  - Somalogic CSF
+  - Mass Spectrometry (matrix-specific if applicable)
+- **Harmonized matrices**: ComBat-adjusted for contributor/site effects
+
+---
+
+# Setup and Dependencies
+
+```{r load-libraries}
+# Data manipulation
+library(tidyverse)
+library(data.table)
+
+# Batch effect correction
+library(sva)  # For ComBat harmonization
+
+# Visualization
+library(ggplot2)
+library(pheatmap)
+library(corrplot)
+library(patchwork)
+
+# Utilities
+library(scales)
+library(knitr)
+library(kableExtra)
+
+# Set theme for all plots
+theme_set(theme_bw(base_size = 12))
+```
+
+```{r set-paths}
+# Define data paths
+raw_dir <- "../../data/raw"
+data_dir <- "../../data/raw"  # GNPC V1 release files (see gnpc_prep/README.md)
+temp_dir <- "../../data/temp_processing"
+
+# Ensure directories exist
+dir.create(temp_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+---
+
+# Verify Reassembled Files
+
+The raw GNPC data files were split into multiple parts and have been reassembled into `data/reassembled/`.
+
+```{r verify-reassembled-files}
+# Check for reassembled Somalogic files
+somalogic_files <- list.files(data_dir, 
+                               pattern = "^Somalogic\\d{2}V1_anonymized\\.csv$", 
+                               full.names = TRUE)
+
+# Check for CSV metadata files
+csv_files <- c(
+  "ClinicalV1_anonymized.csv",
+  "PersonMappingV1_anonymized.csv",
+  "SomalogicMetaV1_anonymized.csv",
+  "SomalogicAnalyteInfoV1_anonymized.csv",
+  "MassSpecV1_anonymized.csv",
+  "GeneticsV1_anonymized.csv",
+  "GNPCLookupV1_anonymized.csv"
+)
+
+# Create file verification summary
+all_files <- c(basename(somalogic_files), csv_files)
+all_paths <- c(somalogic_files, file.path(data_dir, csv_files))
+
+file_summary <- data.frame(
+  File = all_files,
+  Status = sapply(all_paths, function(f) {
+    ifelse(file.exists(f), "Ready", "Missing")
+  }),
+  Size_MB = sapply(all_paths, function(f) {
+    ifelse(file.exists(f), round(file.size(f) / 1024^2, 1), NA)
+  }),
+  stringsAsFactors = FALSE
+)
+
+kable(file_summary, caption = "Reassembled Files Summary") %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  scroll_box(height = "400px")
+```
+
+---
+
+# Load Raw Data Files
+
+## Clinical Data
+
+```{r load-clinical}
+clinical <- fread(file.path(data_dir, "ClinicalV1_anonymized.csv"))
+
+# Check for multiple visits per patient
+visits_per_patient <- clinical %>%
+  group_by(contributor_code) %>%
+  summarize(n_visits = n_distinct(sequential_visit_number), .groups = "drop")
+
+head(clinical, 5) %>%
+  select(1:15) %>%
+  kable(caption = "Clinical Data Preview") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"), 
+                font_size = 10) %>%
+  scroll_box(width = "100%")
+```
+
+**Clinical data dimensions:** `r nrow(clinical)` rows × `r ncol(clinical)` columns  
+**Unique contributors:** `r length(unique(clinical$contributor_code))`  
+**Unique samples:** `r length(unique(clinical$sample_id))`  
+**Unique patients:** `r length(unique(paste(clinical$contributor_code, clinical$sequential_visit_number)))`
+
+**Visit distribution:**
+
+```{r visit-dist-table, echo=FALSE}
+table(visits_per_patient$n_visits) %>%
+  as.data.frame() %>%
+  rename(`Number of Visits` = Var1, Count = Freq) %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+## Person Mapping Data
+
+```{r load-person-mapping}
+person_mapping <- fread(file.path(data_dir, "PersonMappingV1_anonymized.csv"))
+```
+
+**Person mapping dimensions:** `r nrow(person_mapping)` rows × `r ncol(person_mapping)` columns  
+**Unique persons:** `r length(unique(person_mapping$person_id))`  
+**Samples with Somalogic:** `r sum(person_mapping$is_somalogic)`  
+**Samples with Mass Spec:** `r sum(person_mapping$is_mass_spec)`
+
+## Somalogic Metadata
+
+```{r load-somalogic-meta}
+somalogic_meta <- fread(file.path(data_dir, "SomalogicMetaV1_anonymized.csv"))
+```
+
+**Somalogic metadata dimensions:** `r nrow(somalogic_meta)` rows × `r ncol(somalogic_meta)` columns
+
+### Sample Type Distribution
+
+```{r sample-type-dist, echo=FALSE}
+table(somalogic_meta$sample_type) %>%
+  as.data.frame() %>%
+  rename(`Sample Type` = Var1, Count = Freq) %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+### Sample Matrix Distribution
+
+```{r sample-matrix-dist, echo=FALSE}
+table(somalogic_meta$sample_matrix) %>%
+  as.data.frame() %>%
+  rename(`Sample Matrix` = Var1, Count = Freq) %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+**Note:** '-1' in sample_matrix indicates missing/unknown sample type
+
+### Sample Type × Matrix Crosstab
+
+```{r sample-type-matrix-crosstab, echo=FALSE}
+table(somalogic_meta$sample_type, somalogic_meta$sample_matrix) %>% 
+  addmargins() %>% 
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+### Calibrator Matrix Diagnostics
+
+```{r calibrator-matrix-diagnostics}
+# Infer dominant sample matrix per plate from biological samples
+plate_matrix_map <- somalogic_meta %>%
+  filter(sample_type == "Sample") %>%
+  count(plate_id, sample_matrix) %>%
+  group_by(plate_id) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  rename(inferred_matrix = sample_matrix)
+
+# Attach inferred matrix to calibrators
+calibrators_with_matrix <- somalogic_meta %>%
+  filter(sample_type == "Calibrator") %>%
+  left_join(plate_matrix_map, by = "plate_id")
+
+# Table: calibrators per contributor × inferred matrix
+calib_matrix_per_contributor <- calibrators_with_matrix %>%
+  count(contributor_code, inferred_matrix)
+
+if (nrow(calib_matrix_per_contributor) > 0) {
+  calib_matrix_per_contributor %>%
+    knitr::kable(col.names = c("Contributor", "Inferred Matrix", "Calibrator Count")) %>%
+    kableExtra::kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+}
+```
+
+```{r calibrator-matrix-plot, fig.width=10, fig.height=6}
+if (exists("calibrators_with_matrix") && nrow(calibrators_with_matrix) > 0) {
+  ggplot(calibrators_with_matrix,
+         aes(x = contributor_code, fill = inferred_matrix)) +
+    geom_bar(position = "stack") +
+    labs(title = "Calibrators per Contributor by Inferred Matrix",
+         x = "Contributor", y = "Number of calibrators",
+         fill = "Inferred matrix") +
+    theme_bw() +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1))
+}
+```
+
+## Somalogic Analyte Information
+
+```{r load-analyte-info}
+analyte_info <- fread(file.path(data_dir, "SomalogicAnalyteInfoV1_anonymized.csv"))
+
+# Check organism distribution and filter to human proteins
+if ("organism" %in% colnames(analyte_info)) {
+  # Filter to human proteins only
+  analyte_info_human <- analyte_info %>%
+    filter(organism == "Human")
+  
+  # Keep list of human seq_ids for filtering expression data
+  # Convert seq_id format (e.g., "10003-15") to column name format (e.g., "seq_10003_15")
+  human_seq_ids <- paste0("seq_", gsub("-", "_", analyte_info_human$seq_id))
+  
+} else {
+  warning("'organism' column not found in analyte_info")
+  analyte_info_human <- analyte_info
+  human_seq_ids <- analyte_info$seq_id
+}
+```
+
+**Analyte info dimensions:** `r nrow(analyte_info)` rows × `r ncol(analyte_info)` columns  
+**Unique analytes:** `r length(unique(analyte_info$seq_id))`
+
+### Organism Distribution
+
+```{r organism-dist, echo=FALSE}
+if ("organism" %in% colnames(analyte_info)) {
+  table(analyte_info$organism) %>%
+    as.data.frame() %>%
+    rename(Organism = Var1, Count = Freq) %>%
+    arrange(desc(Count)) %>%
+    kable() %>%
+    kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+}
+```
+
+**Filtering to human proteins only:**  
+- Before: `r nrow(analyte_info)` analytes  
+- After: `r nrow(analyte_info_human)` analytes  
+- Removed: `r nrow(analyte_info) - nrow(analyte_info_human)` non-human analytes
+
+## Genetics and Mass Spec Data
+
+```{r load-other-data}
+genetics <- fread(file.path(data_dir, "GeneticsV1_anonymized.csv"))
+mass_spec <- fread(file.path(data_dir, "MassSpecV1_anonymized.csv"))
+```
+
+**Genetics data:** `r nrow(genetics)` rows × `r ncol(genetics)` columns  
+**Mass spec data:** `r nrow(mass_spec)` rows × `r ncol(mass_spec)` columns
+
+---
+
+# Load and Organize Somalogic Expression Data
+
+## Load Somalogic Files
+
+```{r load-somalogic-data}
+# List all Somalogic files
+somalogic_files <- list.files(data_dir, 
+                               pattern = "^Somalogic\\d{2}V1_anonymized\\.csv$", 
+                               full.names = TRUE)
+
+if (length(somalogic_files) == 0) {
+  stop("No Somalogic files found in ", data_dir, "! Check that files were reassembled correctly.")
+}
+
+# Load each file
+message("Loading ", length(somalogic_files), " Somalogic files...")
+somalogic_list <- lapply(somalogic_files, function(file) {
+  message("  Loading: ", basename(file))
+  fread(file)
+})
+
+names(somalogic_list) <- basename(somalogic_files)
+```
+
+**Found `r length(somalogic_files)` Somalogic files**
+
+## Merge Somalogic Data
+
+```{r merge-somalogic}
+# Start with the first file
+soma_merged <- somalogic_list[[1]]
+
+# Merge with remaining files
+for (i in 2:length(somalogic_list)) {
+  soma_merged <- merge(
+    soma_merged,
+    somalogic_list[[i]],
+    by = c("sample_id", "contributor_code", "visit", "sample_type"),
+    all = TRUE,
+    suffixes = c("", paste0("_dup", i))
+  )
+}
+
+# Filter to human proteins only
+seq_cols <- grep("^seq_", colnames(soma_merged), value = TRUE)
+human_seq_cols <- intersect(seq_cols, human_seq_ids)
+non_seq_cols <- setdiff(colnames(soma_merged), seq_cols)
+
+soma_merged <- soma_merged %>%
+  select(all_of(c(non_seq_cols, human_seq_cols)))
+
+# Add sample matrix information from metadata
+soma_merged <- soma_merged %>%
+  left_join(
+    somalogic_meta %>% select(sample_id, contributor_code, visit, sample_matrix, plate_id, row_check),
+    by = c("sample_id", "contributor_code", "visit")
+  )
+```
+
+**Merged Somalogic data dimensions:** `r nrow(soma_merged)` rows × `r ncol(soma_merged)` columns
+
+**Human protein filtering:**  
+- Total seq columns: `r length(seq_cols)`  
+- Human seq columns: `r length(human_seq_cols)`  
+- Removed: `r length(seq_cols) - length(human_seq_cols)` non-human proteins
+
+---
+
+# Separate Samples by Type and Matrix
+
+## Technical Samples (QC, Calibrator, Buffer)
+
+```{r separate-technical-samples}
+soma_technical <- soma_merged %>%
+  filter(sample_type %in% c("Calibrator", "Buffer", "QC"))
+
+soma_samples <- soma_merged %>%
+  filter(sample_type == "Sample")
+
+# Check for duplicate sample_ids
+n_duplicates <- sum(duplicated(soma_samples$sample_id))
+if (n_duplicates > 0) {
+  warning(paste("Found", n_duplicates, "duplicate sample_ids - keeping first occurrence"))
+  soma_samples <- soma_samples %>%
+    distinct(sample_id, .keep_all = TRUE)
+}
+```
+
+**Technical samples (Calibrator/Buffer/QC):** `r nrow(soma_technical)`  
+**Actual biological samples:** `r nrow(soma_samples)`
+
+**Technical sample distribution:**
+
+```{r tech-sample-dist, echo=FALSE}
+table(soma_technical$sample_type) %>%
+  as.data.frame() %>%
+  rename(`Sample Type` = Var1, Count = Freq) %>%
+  kable() %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+## Sample QC Filtering
+
+```{r sample-qc-filtering}
+# Store initial count
+n_samples_before_qc <- nrow(soma_samples)
+
+# Check if row_check column exists (this is the QC pass/fail flag)
+if ("row_check" %in% colnames(soma_samples)) {
+  # Filter to samples that passed QC (row_check == "PASS" or similar)
+  qc_pass_values <- c("PASS", "Pass", "pass", "1", 1, TRUE)
+  
+  soma_samples_qc <- soma_samples %>%
+    filter(row_check %in% qc_pass_values | is.na(row_check))
+  
+  n_failed <- nrow(soma_samples) - nrow(soma_samples_qc)
+  soma_samples <- soma_samples_qc
+} else {
+  n_failed <- 0
+  qc_cols <- grep("check|qc|pass|fail", colnames(soma_samples), ignore.case = TRUE, value = TRUE)
+}
+
+# Additional QC based on normalization scale factors
+norm_outlier_summary <- NULL
+if (any(grepl("^norm_scale", colnames(soma_samples)))) {
+  norm_cols <- grep("^norm_scale", colnames(soma_samples), value = TRUE)
+  
+  norm_outlier_list <- list()
+  for (col in norm_cols) {
+    if (is.numeric(soma_samples[[col]])) {
+      q01 <- quantile(soma_samples[[col]], 0.01, na.rm = TRUE)
+      q99 <- quantile(soma_samples[[col]], 0.99, na.rm = TRUE)
+      
+      outliers <- soma_samples[[col]] < q01 | soma_samples[[col]] > q99
+      n_outliers <- sum(outliers, na.rm = TRUE)
+      
+      if (n_outliers > 0) {
+        norm_outlier_list[[col]] <- data.frame(
+          Column = col,
+          Outliers = n_outliers,
+          Percent = round(100 * n_outliers / nrow(soma_samples), 1)
+        )
+      }
+    }
+  }
+  
+  if (length(norm_outlier_list) > 0) {
+    norm_outlier_summary <- bind_rows(norm_outlier_list)
+  }
+}
+```
+
+**Sample QC Filtering Results:**
+
+```{r qc-results, echo=FALSE}
+if ("row_check" %in% colnames(soma_samples)) {
+  data.frame(
+    Metric = c("Before QC filter", "After QC filter", "Removed (failed QC)"),
+    Count = c(n_samples_before_qc, nrow(soma_samples), n_failed)
+  ) %>%
+    kable() %>%
+    kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+}
+```
+
+**row_check distribution:**
+
+```{r rowcheck-dist, echo=FALSE}
+if ("row_check" %in% colnames(soma_samples)) {
+  table(soma_samples$row_check, useNA = "ifany") %>%
+    as.data.frame() %>%
+    rename(`QC Status` = Var1, Count = Freq) %>%
+    kable() %>%
+    kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+}
+```
+
+**Normalization Scale QC:**
+
+```{r norm-qc, echo=FALSE}
+if (!is.null(norm_outlier_summary)) {
+  norm_outlier_summary %>%
+    kable(caption = "Samples with extreme normalization factors (outside 1st-99th percentile)") %>%
+    kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+}
+```
+
+**Note:** Extreme normalization factors may indicate technical issues. Consider reviewing these samples if downstream QC shows problems.
+
+**Final biological sample count after QC:** `r nrow(soma_samples)`
+
+## Biological Samples by Matrix Type
+
+```{r separate-by-matrix}
+# Clean up sample_matrix: replace "-1" with "Unknown"
+soma_samples <- soma_samples %>%
+  mutate(sample_matrix_clean = ifelse(sample_matrix == "-1", "Unknown", sample_matrix))
+
+sample_matrix_counts <- soma_samples %>%
+  count(sample_matrix_clean) %>%
+  arrange(desc(n))
+
+# Infer matrix for calibrators based on plate assignment
+# (calibrators have sample_matrix == -1, but we can infer from their plate)
+plate_matrix_map <- soma_samples %>%
+  count(plate_id, sample_matrix_clean) %>%
+  group_by(plate_id) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(plate_id, inferred_matrix = sample_matrix_clean)
+
+# Assign inferred matrix to calibrators
+soma_technical_with_matrix <- soma_technical %>%
+  left_join(plate_matrix_map, by = "plate_id") %>%
+  mutate(sample_matrix_clean = coalesce(inferred_matrix, "Unknown"))
+
+# Combine samples and calibrators for expression matrix creation
+# (we need calibrators WITH expression data for batch correction)
+soma_with_calibrators <- bind_rows(soma_samples, soma_technical_with_matrix)
+
+# Separate into different matrices (now includes calibrators)
+soma_edta_plasma <- soma_with_calibrators %>% filter(sample_matrix_clean == "EDTA Plasma")
+soma_citrate_plasma <- soma_with_calibrators %>% filter(sample_matrix_clean == "Citrate Plasma")
+soma_serum <- soma_with_calibrators %>% filter(sample_matrix_clean == "Serum")
+soma_csf <- soma_with_calibrators %>% filter(sample_matrix_clean == "CSF")
+soma_unknown <- soma_with_calibrators %>% filter(sample_matrix_clean == "Unknown")
+```
+
+**Biological Samples by Matrix Type:**
+
+```{r matrix-counts-table, echo=FALSE}
+sample_matrix_counts %>%
+  kable(col.names = c("Sample Matrix", "Count")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+**Sample counts by matrix:**  
+- EDTA Plasma: `r nrow(soma_edta_plasma)`  
+- Citrate Plasma: `r nrow(soma_citrate_plasma)`  
+- Serum: `r nrow(soma_serum)`  
+- CSF: `r nrow(soma_csf)`  
+- Unknown: `r nrow(soma_unknown)`
+
+---
+
+# Create Core Metadata Matrix
+
+The core metadata matrix contains patient-level and visit-level information that applies across all assay types.
+
+```{r create-core-metadata}
+# Start with all biological samples
+core_meta <- soma_samples %>%
+  select(sample_id, contributor_code, visit, sample_type, sample_matrix_clean, plate_id, row_check)
+
+# Add clinical data
+# Note: clinical uses "sequential_visit_number" while Somalogic uses "visit"
+core_meta <- core_meta %>%
+  left_join(clinical, by = c("sample_id", "contributor_code", "visit" = "sequential_visit_number"),
+            suffix = c("", "_clinical"))
+
+# Add person mapping
+core_meta <- core_meta %>%
+  left_join(person_mapping, by = "sample_id", suffix = c("", "_person"))
+
+# Add Somalogic technical QC metrics
+# Don't select contributor_code and visit from somalogic_meta since we already have them
+core_meta <- core_meta %>%
+  left_join(
+    somalogic_meta %>% select(sample_id, 
+                               starts_with("norm_scale"), starts_with("anml_fraction")),
+    by = "sample_id",
+    suffix = c("", "_soma_meta")
+  )
+
+# Add genetics data
+# Note: Some samples may have multiple genetic variants, which would create duplicates
+# We'll keep only the first variant per sample for the core metadata
+# (Full genetics data can be accessed separately if needed)
+genetics_dedup <- genetics %>%
+  group_by(sample_id) %>%
+  slice(1) %>%  # Keep first variant per sample
+  ungroup()
+
+core_meta <- core_meta %>%
+  left_join(genetics_dedup, by = "sample_id", suffix = c("", "_genetics"))
+
+# Clean up ALL duplicate columns systematically
+duplicate_cols <- grep("_(clinical|person|soma_meta|genetics)$", colnames(core_meta), value = TRUE)
+if (length(duplicate_cols) > 0) {
+  core_meta <- core_meta %>%
+    select(-all_of(duplicate_cols))
+}
+
+# Also handle .x/.y suffixes if they exist (backup cleanup)
+xy_cols <- grep("\\.(x|y)$", colnames(core_meta), value = TRUE)
+if (length(xy_cols) > 0) {
+  # Rename .x to original name and remove .y
+  for (col in xy_cols) {
+    if (grepl("\\.x$", col)) {
+      original_name <- sub("\\.x$", "", col)
+      if (!original_name %in% colnames(core_meta)) {
+        core_meta <- core_meta %>%
+          rename(!!original_name := !!col)
+      }
+    }
+  }
+  # Remove all .y columns
+  y_cols <- grep("\\.y$", colnames(core_meta), value = TRUE)
+  if (length(y_cols) > 0) {
+    core_meta <- core_meta %>%
+      select(-all_of(y_cols))
+  }
+}
+
+# Check if contributor_code exists
+if (!"contributor_code" %in% colnames(core_meta)) {
+  stop("contributor_code column missing from core_meta")
+}
+
+# Create patient-level identifier and assign diagnosis
+# 
+# DIAGNOSIS MAPPING LOGIC:
+# The GNPC dataset uses computed_clinical_diagnosis (coded variable) as the primary
+# diagnosis source, supplemented by binary flags (ad, mci_sci, ftd, pd, als, recruited_control).
+# 
+# computed_clinical_diagnosis codes (from data dictionary):
+#   -1 = Not Stated (diagnosis not recorded)
+#    0 = Normal (healthy controls)
+#    1 = Dementia (includes AD, FTD, and other dementias)
+#    2 = MCI (Mild Cognitive Impairment)
+#    3 = Other ND (Other Neurological Disease - includes PD, ALS)
+#
+# REFINEMENT FOR "NOT STATED" SAMPLES:
+# Analysis of 6,111 samples with computed_clinical_diagnosis == -1 revealed:
+#   - 2,576 (42%) have computed_cognitive_impairment == 0 (not impaired)
+#   - 165 (3%) have computed_cognitive_impairment == 1 (impaired)
+#   - 3,370 (55%) have computed_cognitive_impairment == -1 (not stated)
+#
+# We use computed_cognitive_impairment to refine the "Not Stated" category:
+#   - cognitive_impairment == 0 → reclassify as "Control" (cognitively normal)
+#   - cognitive_impairment == 1 → classify as "Cognitively_Impaired" (needs further workup)
+#   - cognitive_impairment == -1 → keep as "Not_Stated" (truly unknown)
+#
+# This refinement recovers 2,576 controls that would otherwise be lost to analysis.
+
+core_meta <- core_meta %>%
+  mutate(
+    patient_id = paste0(contributor_code, "_", person_id),
+    diagnosis = case_when(
+      # Primary mapping: use computed_clinical_diagnosis when available
+      computed_clinical_diagnosis == 1 & ftd == 1 ~ "FTD",
+      computed_clinical_diagnosis == 1 ~ "AD",
+      computed_clinical_diagnosis == 2 ~ "MCI/SCI",
+      computed_clinical_diagnosis == 3 & als == 1 ~ "ALS",
+      computed_clinical_diagnosis == 3 ~ "PD",
+      computed_clinical_diagnosis == 0 ~ "Control",
+      
+      # Refinement for "Not Stated" using cognitive impairment status
+      # Rationale: 42% of "Not Stated" samples are cognitively unimpaired and likely controls
+      computed_clinical_diagnosis == -1 & computed_cognitive_impairment == 0 ~ "Control",
+      computed_clinical_diagnosis == -1 & computed_cognitive_impairment == 1 ~ "Cognitively_Impaired",
+      computed_clinical_diagnosis == -1 & recruited_control == 1 ~ "Control",
+      
+      # Fallback: use binary flags for rows without computed_clinical_diagnosis
+      ad == 1 ~ "AD",
+      mci_sci == 1 ~ "MCI/SCI",
+      recruited_control == 1 ~ "Control",
+      ftd == 1 ~ "FTD",
+      pd == 1 ~ "PD",
+      als == 1 ~ "ALS",
+      
+      # Final catch-all: diagnosis truly not stated
+      computed_clinical_diagnosis == -1 ~ "Not_Stated",
+      TRUE ~ "Other"
+    )
+  )
+```
+
+**Core metadata dimensions:** `r nrow(core_meta)` rows × `r ncol(core_meta)` columns  
+**Genetics data:** `r nrow(genetics)` rows → `r nrow(genetics_dedup)` unique samples
+
+### Diagnosis Mapping Diagnostics
+
+```{r diagnosis-distribution, echo=FALSE}
+# Overall diagnosis distribution
+dx_counts <- core_meta %>%
+  count(diagnosis) %>%
+  arrange(desc(n))
+
+dx_counts %>%
+  knitr::kable(col.names = c("Diagnosis", "Count")) %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+```{r diagnosis-other-flag-summary, echo=FALSE}
+# Summarize flag patterns for rows mapped to "Other"
+dx_flag_cols <- c("ad", "mci_sci", "recruited_control", "ftd", "pd", "als")
+
+other_flag_patterns <- core_meta %>%
+  filter(diagnosis == "Other") %>%
+  mutate(
+    n_flags_nonzero = rowSums(across(all_of(dx_flag_cols),
+                                     ~ ifelse(is.na(.), 0L, as.integer(.)))),
+    n_flags_na = rowSums(across(all_of(dx_flag_cols),
+                                ~ is.na(.)))
+  ) %>%
+  summarize(
+    n_other = n(),
+    any_flag_eq1 = sum(n_flags_nonzero > 0),
+    all_flags_zero = sum(n_flags_nonzero == 0 & n_flags_na == 0),
+    all_flags_na = sum(n_flags_na == length(dx_flag_cols))
+  )
+
+other_flag_patterns %>%
+  knitr::kable(col.names = c("N Other", "Any Flag == 1", "All Flags == 0", "All Flags NA")) %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+```{r diagnosis-raw-columns, echo=FALSE}
+# List raw diagnosis-related columns and preview for "Other" rows
+dx_cols <- grep("dx|diagnosis|diag", names(core_meta), ignore.case = TRUE, value = TRUE)
+dx_cols <- setdiff(dx_cols, "diagnosis")
+
+if (length(dx_cols) > 0) {
+  data.frame(RawDiagnosisColumn = dx_cols) %>%
+    knitr::kable(col.names = "Raw diagnosis-related columns in core_meta") %>%
+    kableExtra::kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+}
+
+if (length(dx_cols) > 0) {
+  core_meta %>%
+    filter(diagnosis == "Other") %>%
+    select(all_of(dx_cols)) %>%
+    head(20) %>%
+    knitr::kable(caption = "Raw diagnosis-related columns for first 20 'Other' rows") %>%
+    kableExtra::kable_styling(bootstrap_options = c("striped", "hover", "condensed"), font_size = 9) %>%
+    kableExtra::scroll_box(width = "100%")
+}
+```
+
+```{r computed-clinical-diagnosis-decode, echo=FALSE}
+# Decode computed_clinical_diagnosis values
+if ("computed_clinical_diagnosis" %in% names(core_meta)) {
+  ccd_summary <- core_meta %>%
+    count(computed_clinical_diagnosis, diagnosis) %>%
+    arrange(computed_clinical_diagnosis, desc(n))
+  
+  ccd_summary %>%
+    knitr::kable(col.names = c("Computed Clinical Dx", "Mapped Diagnosis", "Count"),
+                 caption = "Cross-tabulation: computed_clinical_diagnosis vs mapped diagnosis") %>%
+    kableExtra::kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+  
+  # Also show just the computed_clinical_diagnosis distribution
+  ccd_dist <- core_meta %>%
+    count(computed_clinical_diagnosis) %>%
+    arrange(computed_clinical_diagnosis)
+  
+  ccd_dist %>%
+    knitr::kable(col.names = c("Computed Clinical Dx", "Count"),
+                 caption = "Distribution of computed_clinical_diagnosis values") %>%
+    kableExtra::kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+}
+```
+
+## Longitudinal Data Structure
+
+```{r longitudinal-structure}
+
+# Overall visit summary
+visits_summary <- core_meta %>%
+  group_by(patient_id) %>%
+  summarize(
+    n_visits = n(),
+    n_matrices = n_distinct(sample_matrix_clean),
+    .groups = "drop"
+  )
+
+# Store visit distribution for display
+visit_dist <- as.data.frame(table(visits_summary$n_visits))
+colnames(visit_dist) <- c("Number of Visits", "Number of Patients")
+
+matrix_dist <- as.data.frame(table(visits_summary$n_matrices))
+colnames(matrix_dist) <- c("Number of Matrices", "Number of Patients")
+
+longitudinal_by_matrix <- core_meta %>%
+  group_by(patient_id, sample_matrix_clean) %>%
+  summarize(
+    n_visits = n_distinct(visit),
+    visits = paste(sort(unique(visit)), collapse = ","),
+    .groups = "drop"
+  ) %>%
+  filter(n_visits > 1)  # Only keep truly longitudinal (multiple visits of same matrix)
+
+# Create longitudinal summary table
+longitudinal_summary_table <- longitudinal_by_matrix %>%
+  count(sample_matrix_clean, n_visits) %>%
+  arrange(sample_matrix_clean, n_visits)
+
+# Summary statistics by matrix
+longitudinal_summary_stats <- data.frame(
+  Matrix = character(),
+  Longitudinal_Patients = integer(),
+  Total_Patients = integer(),
+  Percentage = numeric(),
+  stringsAsFactors = FALSE
+)
+
+for (matrix_type in unique(core_meta$sample_matrix_clean)) {
+  long_patients <- longitudinal_by_matrix %>%
+    filter(sample_matrix_clean == matrix_type) %>%
+    nrow()
+  
+  total_patients <- core_meta %>%
+    filter(sample_matrix_clean == matrix_type) %>%
+    pull(patient_id) %>%
+    n_distinct()
+  
+  longitudinal_summary_stats <- rbind(
+    longitudinal_summary_stats,
+    data.frame(
+      Matrix = matrix_type,
+      Longitudinal_Patients = long_patients,
+      Total_Patients = total_patients,
+      Percentage = round(100 * long_patients / total_patients, 1)
+    )
+  )
+}
+
+# Add longitudinal flag to core_meta
+core_meta <- core_meta %>%
+  group_by(patient_id, sample_matrix_clean) %>%
+  mutate(
+    is_longitudinal = n_distinct(visit) > 1,
+    n_visits_this_matrix = n_distinct(visit)
+  ) %>%
+  ungroup()
+```
+
+### Overall Visit Distribution
+
+**Patients by number of visits (any matrix):**
+
+```{r echo=FALSE}
+kable(visit_dist) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+**Patients by number of sample matrices:**
+
+```{r echo=FALSE}
+kable(matrix_dist) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+### Longitudinal Data by Sample Matrix
+
+*Only counting as longitudinal if same patient has multiple visits of the SAME matrix type*
+
+**Patients with longitudinal data (same matrix, multiple visits):**
+
+```{r echo=FALSE}
+kable(longitudinal_summary_table, col.names = c("Sample Matrix", "Number of Visits", "Number of Patients")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+**Longitudinal summary by matrix:**
+
+```{r echo=FALSE}
+kable(longitudinal_summary_stats, col.names = c("Matrix", "Longitudinal Patients", "Total Patients", "Percentage (%)")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Create Expression Matrices by Assay and Sample Type
+
+## Helper Function to Create Expression Matrix
+
+```{r helper-create-expr-matrix}
+create_expression_matrix <- function(data, matrix_name) {
+  
+  if (nrow(data) == 0) {
+    return(list(
+      matrix = NULL,
+      stats = data.frame(
+        Matrix = matrix_name,
+        Status = "No samples found",
+        stringsAsFactors = FALSE
+      )
+    ))
+  }
+  
+  # Extract seq_* columns (protein measurements)
+  seq_cols <- grep("^seq_", colnames(data), value = TRUE)
+  
+  # Create expression matrix
+  expr_mat <- data %>%
+    select(sample_id, all_of(seq_cols)) %>%
+    as.data.frame()
+  
+  # Set sample_id as rownames
+  rownames(expr_mat) <- expr_mat$sample_id
+  expr_mat$sample_id <- NULL
+  
+  # QC: Check missing values
+  missing_per_sample <- rowSums(expr_mat == -1 | is.na(expr_mat))
+  missing_per_protein <- colSums(expr_mat == -1 | is.na(expr_mat))
+  
+  samples_gt10_missing <- sum(missing_per_sample > 0.1 * ncol(expr_mat))
+  proteins_gt10_missing <- sum(missing_per_protein > 0.1 * nrow(expr_mat))
+  
+  # Filter proteins with >50% missing values
+  proteins_to_keep <- missing_per_protein < 0.5 * nrow(expr_mat)
+  n_removed_proteins <- sum(!proteins_to_keep)
+  
+  if (n_removed_proteins > 0) {
+    expr_mat <- expr_mat[, proteins_to_keep]
+  }
+  
+  # Filter samples with >50% missing values
+  missing_per_sample_updated <- rowSums(expr_mat == -1 | is.na(expr_mat))
+  samples_to_keep <- missing_per_sample_updated < 0.5 * ncol(expr_mat)
+  n_removed_samples <- sum(!samples_to_keep)
+  
+  if (n_removed_samples > 0) {
+    expr_mat <- expr_mat[samples_to_keep, ]
+  }
+  
+  # Check for proteins with zero variance (all same value)
+  protein_vars <- apply(expr_mat, 2, function(x) {
+    x_clean <- x[x != -1 & !is.na(x)]
+    if (length(x_clean) < 2) return(0)
+    var(x_clean, na.rm = TRUE)
+  })
+  
+  zero_var_proteins <- protein_vars == 0 | is.na(protein_vars)
+  n_zero_var <- sum(zero_var_proteins)
+  
+  if (n_zero_var > 0) {
+    expr_mat <- expr_mat[, !zero_var_proteins]
+  }
+  
+  # Return matrix and stats
+  return(list(
+    matrix = expr_mat,
+    stats = data.frame(
+      Matrix = matrix_name,
+      Proteins_Before = length(seq_cols),
+      Samples_Before = nrow(data),
+      Samples_gt10pct_Missing = samples_gt10_missing,
+      Proteins_gt10pct_Missing = proteins_gt10_missing,
+      Proteins_Removed_gt50pct = n_removed_proteins,
+      Samples_Removed_gt50pct = n_removed_samples,
+      Proteins_Removed_ZeroVar = n_zero_var,
+      Samples_Final = nrow(expr_mat),
+      Proteins_Final = ncol(expr_mat),
+      stringsAsFactors = FALSE
+    )
+  ))
+}
+```
+
+## Somalogic Expression Matrices
+
+```{r create-somalogic-matrices}
+# Create expression matrices and collect stats
+result_edta <- create_expression_matrix(soma_edta_plasma, "Somalogic EDTA Plasma")
+result_citrate <- create_expression_matrix(soma_citrate_plasma, "Somalogic Citrate Plasma")
+result_serum <- create_expression_matrix(soma_serum, "Somalogic Serum")
+result_csf <- create_expression_matrix(soma_csf, "Somalogic CSF")
+
+# Extract matrices
+expr_soma_edta <- result_edta$matrix
+expr_soma_citrate <- result_citrate$matrix
+expr_soma_serum <- result_serum$matrix
+expr_soma_csf <- result_csf$matrix
+
+# Combine stats for display
+somalogic_matrix_stats <- rbind(
+  result_edta$stats,
+  result_citrate$stats,
+  result_serum$stats,
+  result_csf$stats
+)
+```
+
+### Somalogic Expression Matrix QC Summary
+
+```{r echo=FALSE}
+kable(somalogic_matrix_stats) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE) %>%
+  scroll_box(width = "100%")
+```
+
+## Mass Spectrometry Expression Matrix
+
+```{r create-mass-spec-matrix}
+# Check if mass_spec has sample_matrix information
+has_sample_matrix <- "sample_matrix" %in% colnames(mass_spec)
+
+if (has_sample_matrix) {
+  mass_spec_matrix_dist <- as.data.frame(table(mass_spec$sample_matrix))
+  colnames(mass_spec_matrix_dist) <- c("Sample Matrix", "Count")
+} else {
+  mass_spec_matrix_dist <- NULL
+}
+
+# Extract protein columns (not sample_id, contributor_code, etc.)
+meta_cols <- c("sample_id", "contributor_code", "visit", "sample_matrix", "sample_type")
+protein_cols <- setdiff(colnames(mass_spec), meta_cols)
+
+if (length(protein_cols) > 0) {
+  expr_mass_spec <- mass_spec %>%
+    select(sample_id, all_of(protein_cols)) %>%
+    as.data.frame()
+  
+  rownames(expr_mass_spec) <- expr_mass_spec$sample_id
+  expr_mass_spec$sample_id <- NULL
+  
+  mass_spec_stats <- data.frame(
+    Samples = nrow(expr_mass_spec),
+    Proteins = ncol(expr_mass_spec),
+    Has_Sample_Matrix = has_sample_matrix
+  )
+} else {
+  expr_mass_spec <- NULL
+  mass_spec_stats <- data.frame(
+    Status = "No protein columns found"
+  )
+}
+```
+
+### Mass Spectrometry Matrix Summary
+
+**Dimensions:**
+
+```{r echo=FALSE}
+kable(mass_spec_stats) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+**Sample matrix distribution:**
+
+```{r echo=FALSE, eval=!is.null(mass_spec_matrix_dist)}
+if (!is.null(mass_spec_matrix_dist)) {
+  kable(mass_spec_matrix_dist) %>%
+    kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+}
+```
+
+---
+
+# Align Metadata with Expression Matrices
+
+```{r align-metadata}
+# Helper function to create aligned metadata
+create_aligned_metadata <- function(expr_mat, matrix_name, is_mass_spec = FALSE) {
+  if (is.null(expr_mat)) return(NULL)
+  
+  # For mass spec, we need to build metadata from scratch since it may have different samples
+  if (is_mass_spec) {
+    
+    # Start with sample_ids from expression matrix and get metadata from mass_spec
+    meta_cols_mass_spec <- c("sample_id", "contributor_code", "visit", "sample_matrix", "sample_type")
+    available_cols <- intersect(meta_cols_mass_spec, colnames(mass_spec))
+    
+    meta_aligned <- mass_spec %>%
+      filter(sample_id %in% rownames(expr_mat)) %>%
+      select(all_of(available_cols)) %>%
+      distinct(sample_id, .keep_all = TRUE)
+    
+    # Join with available metadata sources
+    # Note: clinical uses sequential_visit_number, mass spec may use visit
+    # Use suffix to handle duplicate columns, then clean up
+    if ("visit" %in% colnames(meta_aligned) && "contributor_code" %in% colnames(meta_aligned)) {
+      meta_aligned <- meta_aligned %>%
+        left_join(clinical, by = c("sample_id", "contributor_code", "visit" = "sequential_visit_number"), 
+                  suffix = c("", "_clinical")) %>%
+        left_join(person_mapping, by = "sample_id", suffix = c("", "_person")) %>%
+        left_join(genetics_dedup, by = "sample_id", suffix = c("", "_genetics"))
+    } else if ("contributor_code" %in% colnames(meta_aligned)) {
+      meta_aligned <- meta_aligned %>%
+        left_join(clinical, by = c("sample_id", "contributor_code"), 
+                  suffix = c("", "_clinical")) %>%
+        left_join(person_mapping, by = "sample_id", suffix = c("", "_person")) %>%
+        left_join(genetics_dedup, by = "sample_id", suffix = c("", "_genetics"))
+    } else {
+      # No contributor_code in mass spec, join by sample_id only
+      meta_aligned <- meta_aligned %>%
+        left_join(clinical, by = "sample_id", suffix = c("", "_clinical")) %>%
+        left_join(person_mapping, by = "sample_id", suffix = c("", "_person")) %>%
+        left_join(genetics_dedup, by = "sample_id", suffix = c("", "_genetics"))
+    }
+    
+    # Clean up duplicate columns - keep the original, remove suffixed versions
+    duplicate_cols <- grep("_(clinical|person|genetics)$", colnames(meta_aligned), value = TRUE)
+    if (length(duplicate_cols) > 0) {
+      meta_aligned <- meta_aligned %>%
+        select(-all_of(duplicate_cols))
+    }
+    
+    # Add diagnosis column
+    meta_aligned <- meta_aligned %>%
+      mutate(
+        diagnosis = case_when(
+          ad == 1 ~ "AD",
+          mci_sci == 1 ~ "MCI/SCI",
+          recruited_control == 1 ~ "Control",
+          ftd == 1 ~ "FTD",
+          pd == 1 ~ "PD",
+          als == 1 ~ "ALS",
+          TRUE ~ "Other"
+        )
+      )
+    
+    # Add patient_id if we have the necessary columns
+    if ("contributor_code" %in% colnames(meta_aligned) && "person_id" %in% colnames(meta_aligned)) {
+      meta_aligned <- meta_aligned %>%
+        mutate(patient_id = paste0(contributor_code, "_", person_id))
+    }
+    
+    # Ensure proper order
+    meta_aligned <- meta_aligned %>%
+      arrange(match(sample_id, rownames(expr_mat)))
+    
+  } else {
+    # For Somalogic, combine core_meta (biological samples) with soma_technical (calibrators/QC/buffer)
+    # core_meta has clinical data, soma_technical has technical sample metadata
+    
+    # Get biological samples from core_meta
+    meta_biological <- core_meta %>%
+      filter(sample_id %in% rownames(expr_mat))
+    
+    # Get technical samples (calibrators, QC, buffer) from soma_technical_with_matrix
+    meta_technical <- soma_technical_with_matrix %>%
+      filter(sample_id %in% rownames(expr_mat)) %>%
+      # Add placeholder columns to match core_meta structure
+      mutate(
+        diagnosis = "Technical",
+        patient_id = NA_character_,
+        is_longitudinal = FALSE,
+        n_visits_this_matrix = 1
+      )
+    
+    # Combine biological and technical samples
+    meta_aligned <- bind_rows(meta_biological, meta_technical) %>%
+      arrange(match(sample_id, rownames(expr_mat)))
+  }
+  
+  # Verify alignment
+  if (!all(meta_aligned$sample_id == rownames(expr_mat))) {
+    n_expr_not_meta <- sum(!rownames(expr_mat) %in% meta_aligned$sample_id)
+    n_meta_not_expr <- sum(!meta_aligned$sample_id %in% rownames(expr_mat))
+    stop(
+      sprintf(
+        "Metadata alignment failed for %s: %d expr samples not in meta, %d meta samples not in expr",
+        matrix_name,
+        n_expr_not_meta,
+        n_meta_not_expr
+      )
+    )
+  }
+  
+  return(meta_aligned)
+}
+
+# Create aligned metadata for each matrix
+meta_soma_edta <- create_aligned_metadata(expr_soma_edta, "Somalogic EDTA Plasma", is_mass_spec = FALSE)
+meta_soma_citrate <- create_aligned_metadata(expr_soma_citrate, "Somalogic Citrate Plasma", is_mass_spec = FALSE)
+meta_soma_serum <- create_aligned_metadata(expr_soma_serum, "Somalogic Serum", is_mass_spec = FALSE)
+meta_soma_csf <- create_aligned_metadata(expr_soma_csf, "Somalogic CSF", is_mass_spec = FALSE)
+meta_mass_spec <- create_aligned_metadata(expr_mass_spec, "Mass Spec", is_mass_spec = TRUE)
+```
+
+## Save Checkpoint: Pre-Correction Data
+
+```{r save-checkpoint-precorrection}
+# Save expression matrices (raw, QC-filtered, but not batch corrected)
+checkpoint_data <- list(
+  # Expression matrices
+  expr_soma_edta = expr_soma_edta,
+  expr_soma_citrate = expr_soma_citrate,
+  expr_soma_serum = expr_soma_serum,
+  expr_soma_csf = expr_soma_csf,
+  expr_mass_spec = expr_mass_spec,
+  
+  # Metadata matrices
+  meta_soma_edta = meta_soma_edta,
+  meta_soma_citrate = meta_soma_citrate,
+  meta_soma_serum = meta_soma_serum,
+  meta_soma_csf = meta_soma_csf,
+  meta_mass_spec = meta_mass_spec,
+  
+  # Core metadata
+  core_meta = core_meta,
+  
+  # Technical samples for calibrator correction
+  soma_technical = soma_technical,
+  
+  # Analyte info
+  analyte_info_human = analyte_info_human
+)
+
+# Create checkpoint directory if it doesn't exist
+checkpoint_dir <- file.path(temp_dir, "step1_processed_data")
+dir.create(checkpoint_dir, showWarnings = FALSE, recursive = TRUE)
+
+checkpoint_path <- file.path(checkpoint_dir, "checkpoint_pre_correction.rds")
+saveRDS(checkpoint_data, checkpoint_path)
+```
+
+**Checkpoint saved to:** `r checkpoint_path`
+
+---
+
+# Summary
+
+## Data Processing Complete
+
+**Step 1 Output:**
+
+- **Checkpoint file:** `step1_processed_data/checkpoint_pre_correction.rds`
+- **Contains:** Expression matrices, metadata, and protein annotations for all sample types
+- **Status:** Ready for downstream processing
+
+## Matrices Created
+
+```{r summary-table, echo=FALSE}
+summary_df <- data.frame(
+  Matrix = c("Somalogic EDTA Plasma", "Somalogic Citrate Plasma", "Somalogic Serum", 
+             "Somalogic CSF", "Mass Spectrometry"),
+  Samples = c(
+    nrow(expr_soma_edta),
+    nrow(expr_soma_citrate),
+    nrow(expr_soma_serum),
+    nrow(expr_soma_csf),
+    nrow(expr_mass_spec)
+  ),
+  Proteins = c(
+    ncol(expr_soma_edta),
+    ncol(expr_soma_citrate),
+    ncol(expr_soma_serum),
+    ncol(expr_soma_csf),
+    ncol(expr_mass_spec)
+  )
+)
+
+kable(summary_df, caption = "Processed Data Summary") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Next Steps
+
+Run the remaining pipeline steps:
+
+1. **Step 2:** Extract CSF and matched plasma datasets (`02_create_csf_datasets.Rmd`)
+2. **Step 3:** Apply batch correction with ComBat (`03_batch_correction.Rmd`)
+3. **Step 4:** Organize final analysis-ready datasets (`04_organize_datasets.Rmd`)
+
+Or run the complete pipeline:
+
+```bash
+bash run_pipeline.sh
+```
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```

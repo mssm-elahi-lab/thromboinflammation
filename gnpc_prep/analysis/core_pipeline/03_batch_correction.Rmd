@@ -1,0 +1,577 @@
+---
+title: "GNPC Batch Correction - CSF and Plasma"
+author: "Jonah Nadelmann Keller"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 14,
+  fig.height = 8
+)
+```
+
+# Overview
+
+**Strategy:**
+1. **One big batch correction for ALL CSF** (maximizes samples, reduces noise)
+2. **One big batch correction for ALL matched Plasma** (maximizes samples, reduces noise)
+3. **Batch by contributor_code** (site-level correction)
+4. **Preserve biological variation** (age, sex, diagnosis protected as covariates)
+5. **Show before/after PCA** to validate correction
+
+---
+
+# Load Libraries
+
+```{r load-libraries}
+library(tidyverse)
+library(sva)  # ComBat
+library(patchwork)  # Plot layouts
+library(knitr)
+library(kableExtra)
+
+# Install impute from Bioconductor if needed
+if (!requireNamespace("impute", quietly = TRUE)) {
+  message("Installing impute package from Bioconductor...")
+  if (!requireNamespace("BiocManager", quietly = TRUE)) {
+    install.packages("BiocManager")
+  }
+  BiocManager::install("impute", update = FALSE, ask = FALSE)
+}
+library(impute)  # KNN imputation for missing values
+
+temp_dir <- "../../data/temp_processing"
+```
+
+---
+
+# Load Data
+
+```{r load-data}
+checkpoint_file <- file.path(temp_dir, "step1_processed_data/checkpoint_pre_correction.rds")
+checkpoint <- readRDS(checkpoint_file)
+
+# Helper function: Convert SomaLogic's -1 missing data code to NA
+clean_somalogic_missing <- function(expr_mat) {
+  if (is.null(expr_mat)) return(NULL)
+  expr_mat[expr_mat == -1] <- NA
+  return(expr_mat)
+}
+
+# Extract and clean ALL CSF and EDTA Plasma
+expr_soma_csf <- clean_somalogic_missing(checkpoint$expr_soma_csf)
+expr_soma_edta <- clean_somalogic_missing(checkpoint$expr_soma_edta)
+meta_soma_csf <- checkpoint$meta_soma_csf
+meta_soma_edta <- checkpoint$meta_soma_edta
+
+# Remove technical samples (keep only biological samples)
+meta_soma_csf <- meta_soma_csf %>% filter(sample_type == "Sample")
+meta_soma_edta <- meta_soma_edta %>% filter(sample_type == "Sample")
+expr_soma_csf <- expr_soma_csf[meta_soma_csf$sample_id, ]
+expr_soma_edta <- expr_soma_edta[meta_soma_edta$sample_id, ]
+
+# CRITICAL: Convert -1 to NA in metadata (SomaLogic missing data code)
+# This applies to age, sex, and any other numeric fields
+meta_soma_csf <- meta_soma_csf %>%
+  mutate(
+    age_at_visit = ifelse(age_at_visit == -1, NA, age_at_visit),
+    sex = ifelse(sex == -1, NA, sex)
+  )
+
+meta_soma_edta <- meta_soma_edta %>%
+  mutate(
+    age_at_visit = ifelse(age_at_visit == -1, NA, age_at_visit),
+    sex = ifelse(sex == -1, NA, sex)
+  )
+
+# Load matched pairs info
+step2_dir <- file.path(temp_dir, "step2_csf_extraction")
+matched_pairs <- readRDS(file.path(step2_dir, "matched_pairs_table.rds"))
+```
+
+**Data loaded:**
+
+- All CSF samples: **`r nrow(expr_soma_csf)`**
+- All EDTA Plasma samples: **`r nrow(expr_soma_edta)`**
+- Matched CSF-Plasma pairs: **`r nrow(matched_pairs)`**
+
+---
+
+# Prepare Data for Batch Correction
+
+```{r prepare-data}
+# Get protein columns
+protein_cols_csf <- grep("^seq_", colnames(expr_soma_csf), value = TRUE)
+protein_cols_plasma <- grep("^seq_", colnames(expr_soma_edta), value = TRUE)
+
+# Log transform
+expr_csf_log <- log2(expr_soma_csf[, protein_cols_csf] + 1)
+expr_plasma_log <- log2(expr_soma_edta[, protein_cols_plasma] + 1)
+
+# Filter proteins with >50% missing values
+filter_proteins <- function(expr_log, threshold = 0.5) {
+  pct_na <- colSums(is.na(expr_log)) / nrow(expr_log)
+  valid_proteins <- colnames(expr_log)[pct_na < threshold]
+  message(sprintf("  Kept %d/%d proteins (<%d%% missing)", 
+                  length(valid_proteins), ncol(expr_log), threshold * 100))
+  return(valid_proteins)
+}
+
+valid_proteins_csf <- filter_proteins(expr_csf_log)
+valid_proteins_plasma <- filter_proteins(expr_plasma_log)
+
+# Filter to valid proteins
+expr_csf_log <- expr_csf_log[, valid_proteins_csf]
+expr_plasma_log <- expr_plasma_log[, valid_proteins_plasma]
+
+# Summary
+prep_summary <- data.frame(
+  Matrix = c("CSF", "Plasma"),
+  Samples = c(nrow(expr_csf_log), nrow(expr_plasma_log)),
+  Total_Proteins = c(length(protein_cols_csf), length(protein_cols_plasma)),
+  Valid_Proteins = c(length(valid_proteins_csf), length(valid_proteins_plasma)),
+  Contributors = c(n_distinct(meta_soma_csf$contributor_code), 
+                   n_distinct(meta_soma_edta$contributor_code))
+)
+
+kable(prep_summary, caption = "Data Preparation Summary") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+---
+
+# PCA Helper Function
+
+```{r pca-function}
+run_pca_plot <- function(expr_mat, meta_df, title, color_by = "diagnosis") {
+  # Filter to top 1000 most variable proteins
+  protein_vars <- apply(expr_mat, 2, var, na.rm = TRUE)
+  protein_vars <- protein_vars[!is.na(protein_vars) & protein_vars > 0]
+  top_proteins <- names(sort(protein_vars, decreasing = TRUE)[1:min(1000, length(protein_vars))])
+  
+  # Get complete cases
+  complete_cases <- complete.cases(expr_mat[, top_proteins])
+  
+  if (sum(complete_cases) < 10) {
+    message(sprintf("Warning: Only %d complete cases for PCA", sum(complete_cases)))
+    return(NULL)
+  }
+  
+  # Run PCA
+  pca_result <- prcomp(expr_mat[complete_cases, top_proteins], center = TRUE, scale. = TRUE)
+  
+  # Create plot data
+  pca_df <- data.frame(
+    PC1 = pca_result$x[, 1],
+    PC2 = pca_result$x[, 2],
+    sample_id = rownames(pca_result$x)
+  ) %>%
+    left_join(meta_df %>% select(sample_id, contributor_code, diagnosis, age_at_visit, sex), 
+              by = "sample_id")
+  
+  # Calculate variance explained
+  var_exp <- summary(pca_result)$importance[2, 1:2] * 100
+  
+  # Create plot
+  p <- ggplot(pca_df, aes(x = PC1, y = PC2, color = .data[[color_by]])) +
+    geom_point(alpha = 0.5, size = 2) +
+    labs(
+      title = title,
+      x = sprintf("PC1 (%.1f%% variance)", var_exp[1]),
+      y = sprintf("PC2 (%.1f%% variance)", var_exp[2]),
+      color = color_by
+    ) +
+    theme_bw() +
+    theme(legend.position = "right")
+  
+  return(list(plot = p, pca_df = pca_df, var_exp = var_exp))
+}
+```
+
+---
+
+# Before Correction: PCA
+
+```{r pca-before, fig.width=16, fig.height=8}
+# CSF - Before
+pca_csf_before_dx <- run_pca_plot(expr_csf_log, meta_soma_csf, 
+                                   "CSF Before Correction (by Diagnosis)", 
+                                   color_by = "diagnosis")
+
+pca_csf_before_site <- run_pca_plot(expr_csf_log, meta_soma_csf, 
+                                     "CSF Before Correction (by Site)", 
+                                     color_by = "contributor_code")
+
+# Plasma - Before
+pca_plasma_before_dx <- run_pca_plot(expr_plasma_log, meta_soma_edta, 
+                                      "Plasma Before Correction (by Diagnosis)", 
+                                      color_by = "diagnosis")
+
+pca_plasma_before_site <- run_pca_plot(expr_plasma_log, meta_soma_edta, 
+                                        "Plasma Before Correction (by Site)", 
+                                        color_by = "contributor_code")
+
+# Display
+p_before_combined <- (pca_csf_before_dx$plot | pca_csf_before_site$plot) /
+                     (pca_plasma_before_dx$plot | pca_plasma_before_site$plot)
+print(p_before_combined)
+
+# Save before correction plots
+dir.create("../../results/figures", recursive = TRUE, showWarnings = FALSE)
+
+# CSF before correction
+p_csf_before <- pca_csf_before_dx$plot | pca_csf_before_site$plot
+ggsave("../../results/figures/Extended_Data_Fig_3_CSF_Before_Correction.png",
+       p_csf_before, width = 16, height = 8, dpi = 300)
+ggsave("../../results/figures/Extended_Data_Fig_3_CSF_Before_Correction.svg",
+       p_csf_before, width = 16, height = 8)
+
+# Plasma before correction
+p_plasma_before <- pca_plasma_before_dx$plot | pca_plasma_before_site$plot
+ggsave("../../results/figures/Extended_Data_Fig_3_Plasma_Before_Correction.png",
+       p_plasma_before, width = 16, height = 8, dpi = 300)
+ggsave("../../results/figures/Extended_Data_Fig_3_Plasma_Before_Correction.svg",
+       p_plasma_before, width = 16, height = 8)
+```
+
+---
+
+# ComBat Batch Correction
+
+```{r combat-correction}
+# Function to run ComBat with covariates
+run_combat_with_covariates <- function(expr_log, meta_df, matrix_name) {
+  message(sprintf("\n=== Running ComBat for %s ===", matrix_name))
+  message(sprintf("Input: %d samples, %d proteins", nrow(expr_log), ncol(expr_log)))
+  
+  # CRITICAL: ComBat cannot handle NAs - use KNN imputation
+  # Strategy: Remove proteins with >50% missing (unreliable), then impute remaining NAs
+  
+  # Step 1: Remove proteins with >50% missing (these are unreliable)
+  pct_na_proteins <- colSums(is.na(expr_log)) / nrow(expr_log)
+  valid_proteins <- colnames(expr_log)[pct_na_proteins < 0.5]
+  n_removed_proteins <- ncol(expr_log) - length(valid_proteins)
+  expr_log <- expr_log[, valid_proteins]
+  message(sprintf("  Removed %d proteins with >50%% missing (kept %d)", 
+                  n_removed_proteins, length(valid_proteins)))
+  
+  # Step 2: Count NAs before imputation
+  n_nas_before <- sum(is.na(expr_log))
+  pct_nas_before <- n_nas_before / (nrow(expr_log) * ncol(expr_log)) * 100
+  message(sprintf("  NAs before imputation: %d (%.2f%%)", n_nas_before, pct_nas_before))
+  
+  # Step 3: KNN imputation for remaining NAs
+  if (n_nas_before > 0) {
+    message("  Running KNN imputation (k=10)...")
+    # impute.knn expects features × samples (transpose)
+    expr_log_t <- t(expr_log)
+    expr_imputed <- impute.knn(expr_log_t, k = 10, rowmax = 0.5, colmax = 0.8)
+    expr_log <- t(expr_imputed$data)  # Transpose back to samples × features
+    
+    n_nas_after <- sum(is.na(expr_log))
+    message(sprintf("  NAs after imputation: %d", n_nas_after))
+  } else {
+    message("  No NAs to impute")
+  }
+  
+  if (nrow(expr_log) < 10) {
+    message(sprintf("Too few samples (%d) - aborting ComBat", nrow(expr_log)))
+    return(NULL)
+  }
+  
+  # Batch variable: contributor_code
+  batch <- factor(meta_df$contributor_code)
+  message(sprintf("  Batches (contributors): %d", nlevels(batch)))
+  
+  # Check batch sizes
+  batch_sizes <- table(batch)
+  if (any(batch_sizes < 2)) {
+    message(sprintf("  WARNING: %d batches have <2 samples", sum(batch_sizes < 2)))
+  }
+  
+  # Create covariate model matrix to PRESERVE biological variation
+  # NOTE: Cannot include diagnosis - it's confounded with contributor_code (site)
+  # Strategy: Filter out samples with missing age/sex (NA), then use age+sex as covariates
+  
+  # Identify samples with valid age and sex (not NA)
+  valid_samples <- !is.na(meta_df$age_at_visit) & !is.na(meta_df$sex)
+  n_removed <- sum(!valid_samples)
+  
+  if (n_removed > 0) {
+    message(sprintf("  Removing %d samples with missing age/sex (NA)", n_removed))
+    expr_log <- expr_log[valid_samples, ]
+    meta_df <- meta_df[valid_samples, ]
+  }
+  
+  # Create covariate dataframe
+  covariate_df <- meta_df %>%
+    select(age_at_visit, sex) %>%
+    mutate(
+      sex = factor(sex, levels = c(1, 2), labels = c("Male", "Female"))
+    )
+  
+  # Verify no NAs in covariates
+  if (any(is.na(covariate_df$age_at_visit)) || any(is.na(covariate_df$sex))) {
+    message("  ERROR: NAs still present in covariates after filtering!")
+    return(NULL)
+  }
+  
+  # Create model matrix (age + sex)
+  mod <- model.matrix(~ age_at_visit + sex, data = covariate_df)
+  message(sprintf("  Covariates: %d (age, sex)", ncol(mod) - 1))
+  
+  # Update batch to match filtered samples
+  batch <- factor(meta_df$contributor_code)
+  
+  # Run ComBat
+  tryCatch({
+    message("  Starting ComBat...")
+    expr_combat <- ComBat(
+      dat = t(expr_log),  # ComBat expects features × samples
+      batch = batch,
+      mod = mod,  # Preserve biological variation
+      par.prior = TRUE,
+      prior.plots = FALSE
+    )
+    
+    # Transpose back to samples × features
+    expr_combat <- t(expr_combat)
+    
+    message(sprintf("ComBat complete for %s: %d samples × %d proteins\n", 
+                    matrix_name, nrow(expr_combat), ncol(expr_combat)))
+    return(expr_combat)
+    
+  }, error = function(e) {
+    message(sprintf("ComBat failed for %s: %s\n", matrix_name, e$message))
+    return(NULL)
+  })
+}
+
+# Apply ComBat to ALL CSF
+expr_csf_combat <- run_combat_with_covariates(expr_csf_log, meta_soma_csf, "All CSF")
+
+# Check result
+if (!is.null(expr_csf_combat)) {
+  cat(sprintf("\nCSF ComBat SUCCESS: %d samples × %d proteins\n\n", 
+              nrow(expr_csf_combat), ncol(expr_csf_combat)))
+} else {
+  cat("\nCSF ComBat FAILED\n\n")
+}
+
+# Apply ComBat to ALL Plasma samples
+expr_plasma_combat <- run_combat_with_covariates(
+  expr_plasma_log, 
+  meta_soma_edta, 
+  "All Plasma"
+)
+
+# Check result
+if (!is.null(expr_plasma_combat)) {
+  cat(sprintf("\nPlasma ComBat SUCCESS: %d samples × %d proteins\n\n", 
+              nrow(expr_plasma_combat), ncol(expr_plasma_combat)))
+} else {
+  cat("\nPlasma ComBat FAILED\n\n")
+}
+```
+
+---
+
+# After Correction: PCA
+
+```{r pca-after, fig.width=16, fig.height=8}
+# Check if ComBat succeeded
+if (is.null(expr_csf_combat)) {
+  message("ERROR: CSF ComBat failed - cannot create after PCA")
+  pca_csf_after_dx <- NULL
+  pca_csf_after_site <- NULL
+} else {
+  # CSF - After
+  pca_csf_after_dx <- run_pca_plot(expr_csf_combat, meta_soma_csf, 
+                                    "CSF After Correction (by Diagnosis)", 
+                                    color_by = "diagnosis")
+  
+  pca_csf_after_site <- run_pca_plot(expr_csf_combat, meta_soma_csf, 
+                                      "CSF After Correction (by Site)", 
+                                      color_by = "contributor_code")
+}
+
+if (is.null(expr_plasma_combat)) {
+  message("ERROR: Plasma ComBat failed - cannot create after PCA")
+  pca_plasma_after_dx <- NULL
+  pca_plasma_after_site <- NULL
+} else {
+  # Plasma - After (use full metadata, filtered to samples in combat output)
+  meta_plasma_combat <- meta_soma_edta %>% filter(sample_id %in% rownames(expr_plasma_combat))
+  
+  pca_plasma_after_dx <- run_pca_plot(expr_plasma_combat, meta_plasma_combat, 
+                                       "Plasma After Correction (by Diagnosis)", 
+                                       color_by = "diagnosis")
+  
+  pca_plasma_after_site <- run_pca_plot(expr_plasma_combat, meta_plasma_combat, 
+                                         "Plasma After Correction (by Site)", 
+                                         color_by = "contributor_code")
+}
+
+# Display (only if both succeeded)
+if (!is.null(pca_csf_after_dx) && !is.null(pca_plasma_after_dx)) {
+  p_after_combined <- (pca_csf_after_dx$plot | pca_csf_after_site$plot) /
+                      (pca_plasma_after_dx$plot | pca_plasma_after_site$plot)
+  print(p_after_combined)
+  
+  # Save after correction plots
+  # CSF after correction
+  p_csf_after <- pca_csf_after_dx$plot | pca_csf_after_site$plot
+  ggsave("../../results/figures/Extended_Data_Fig_3_CSF_After_Correction.png",
+         p_csf_after, width = 16, height = 8, dpi = 300)
+  ggsave("../../results/figures/Extended_Data_Fig_3_CSF_After_Correction.svg",
+         p_csf_after, width = 16, height = 8)
+  
+  # Plasma after correction
+  p_plasma_after <- pca_plasma_after_dx$plot | pca_plasma_after_site$plot
+  ggsave("../../results/figures/Extended_Data_Fig_3_Plasma_After_Correction.png",
+         p_plasma_after, width = 16, height = 8, dpi = 300)
+  ggsave("../../results/figures/Extended_Data_Fig_3_Plasma_After_Correction.svg",
+         p_plasma_after, width = 16, height = 8)
+} else {
+  message("Skipping after-correction PCA plots due to ComBat failure")
+}
+```
+
+---
+
+# Before vs After Comparison
+
+```{r comparison-csf, fig.width=14, fig.height=12}
+# CSF comparison (2x2 grid: Before/After × Diagnosis/Site)
+if (!is.null(pca_csf_after_dx)) {
+  p_csf_comparison <- ((pca_csf_before_dx$plot + ggtitle("CSF Before (Diagnosis)")) | 
+                       (pca_csf_after_dx$plot + ggtitle("CSF After (Diagnosis)"))) /
+                      ((pca_csf_before_site$plot + ggtitle("CSF Before (Site)")) | 
+                       (pca_csf_after_site$plot + ggtitle("CSF After (Site)")))
+  print(p_csf_comparison)
+  
+  # Save CSF comparison plot
+  ggsave("../../results/figures/Extended_Data_Fig_3_CSF_Before_After_Comparison.png",
+         p_csf_comparison, width = 14, height = 12, dpi = 300)
+  ggsave("../../results/figures/Extended_Data_Fig_3_CSF_Before_After_Comparison.svg",
+         p_csf_comparison, width = 14, height = 12)
+} else {
+  message("Cannot create CSF comparison plot - ComBat failed")
+}
+```
+
+```{r comparison-plasma, fig.width=14, fig.height=12}
+# Plasma comparison (2x2 grid: Before/After × Diagnosis/Site)
+if (!is.null(pca_plasma_after_dx)) {
+  p_plasma_comparison <- ((pca_plasma_before_dx$plot + ggtitle("Plasma Before (Diagnosis)")) | 
+                          (pca_plasma_after_dx$plot + ggtitle("Plasma After (Diagnosis)"))) /
+                         ((pca_plasma_before_site$plot + ggtitle("Plasma Before (Site)")) | 
+                          (pca_plasma_after_site$plot + ggtitle("Plasma After (Site)")))
+  print(p_plasma_comparison)
+  
+  # Save Plasma comparison plot
+  ggsave("../../results/figures/Extended_Data_Fig_3_Plasma_Before_After_Comparison.png",
+         p_plasma_comparison, width = 14, height = 12, dpi = 300)
+  ggsave("../../results/figures/Extended_Data_Fig_3_Plasma_Before_After_Comparison.svg",
+         p_plasma_comparison, width = 14, height = 12)
+} else {
+  message("Cannot create Plasma comparison plot - ComBat failed")
+}
+```
+
+**Expected outcome:**
+- **Before:** Samples cluster by **site** (batch effect)
+- **After:** Samples cluster by **diagnosis** (biological signal preserved)
+
+---
+
+# Variance Explained Summary
+
+```{r variance-summary}
+if (!is.null(pca_csf_after_dx) && !is.null(pca_plasma_after_dx)) {
+  variance_summary <- data.frame(
+    Matrix = c("CSF", "CSF", "Plasma", "Plasma"),
+    Timepoint = c("Before", "After", "Before", "After"),
+    PC1_Variance = c(
+      pca_csf_before_dx$var_exp[1],
+      pca_csf_after_dx$var_exp[1],
+      pca_plasma_before_dx$var_exp[1],
+      pca_plasma_after_dx$var_exp[1]
+    ),
+    PC2_Variance = c(
+      pca_csf_before_dx$var_exp[2],
+      pca_csf_after_dx$var_exp[2],
+      pca_plasma_before_dx$var_exp[2],
+      pca_plasma_after_dx$var_exp[2]
+    )
+  )
+  
+  kable(variance_summary, digits = 2, 
+        caption = "Variance Explained by PC1 and PC2 (%)") %>%
+    kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+} else {
+  message("Cannot create variance summary - ComBat failed")
+}
+```
+
+---
+
+# Save Batch-Corrected Data
+
+```{r save-data}
+output_dir <- file.path(temp_dir, "batch_corrected")
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Save CSF (all samples, batch-corrected)
+csf_batch_corrected <- list(
+  expression_combat = expr_csf_combat,
+  expression_raw_log = expr_csf_log,
+  metadata = meta_soma_csf,
+  protein_list = valid_proteins_csf
+)
+
+saveRDS(csf_batch_corrected, file.path(output_dir, "csf_all_batch_corrected.rds"))
+
+# Save Plasma (ALL samples, batch-corrected)
+# Get metadata for samples that survived ComBat (some removed due to missing age/sex)
+meta_plasma_combat <- meta_soma_edta %>% filter(sample_id %in% rownames(expr_plasma_combat))
+
+plasma_batch_corrected <- list(
+  expression_combat = expr_plasma_combat,
+  expression_raw_log = expr_plasma_log[rownames(expr_plasma_combat), ],
+  metadata = meta_plasma_combat,
+  protein_list = valid_proteins_plasma
+)
+
+saveRDS(plasma_batch_corrected, file.path(output_dir, "plasma_all_batch_corrected.rds"))
+
+# Save matched pairs info
+saveRDS(matched_pairs, file.path(output_dir, "matched_pairs_table.rds"))
+```
+
+**Saved to:** `r output_dir`
+
+Files:
+- `csf_all_batch_corrected.rds` - All CSF samples (n=`r nrow(expr_csf_combat)`)
+- `plasma_all_batch_corrected.rds` - All plasma samples (n=`r nrow(expr_plasma_combat)`)
+- `matched_pairs_table.rds` - CSF-Plasma pairing information
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```

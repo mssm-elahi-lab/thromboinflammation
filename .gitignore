@@ -1,0 +1,41 @@
+# No data or results are ever committed: only code and the READMEs that describe the data.
+Data/**
+!Data/README.md
+!Data/Scripts/
+!Data/Scripts/**
+!Data/GNPC/
+!Data/GNPC/cohorts_strict
+!Data/GNPC/cohorts_loose
+!Data/GNPC/raw
+gnpc_prep/data/**
+!gnpc_prep/data/raw/
+!gnpc_prep/data/raw/README.md
+Results/**
+!Results/pathways/
+!Results/pathways/data/
+!Results/pathways/data/thematic_groups.py
+
+# never commit, wherever they appear
+*.pkl
+*.rds
+*.h5Seurat
+*.adat
+*.xlsx
+*.xls
+*.csv
+*.tsv
+*.parquet
+*.feather
+
+# notebook and R leftovers
+.ipynb_checkpoints/
+*.nbconvert.ipynb
+Rplots.pdf
+*.html
+.Rhistory
+.RData
+.Rproj.user/
+__pycache__/
+*.pyc
+.DS_Store
+.venv/

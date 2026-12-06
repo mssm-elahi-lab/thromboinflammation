@@ -1,0 +1,9 @@
+# R 4.5. CRAN unless noted.
+tidyverse dplyr tidyr tibble readr readxl stringr data.table
+broom broom.mixed lme4 lmerTest mediation ppcor lmtest moments MASS
+ggplot2 ggpubr ggsignif ggrastr patchwork viridis RColorBrewer scales svglite ragg
+pheatmap dendextend FactoMineR factoextra
+knitr rmarkdown kableExtra gtsummary flextable officer pagedown openxlsx writexl
+reticulate here
+sva            # Bioconductor (ComBat, GNPC processing)
+Seurat SeuratDisk   # stage 6 only; SeuratDisk from GitHub (mojaveazure/seurat-disk)

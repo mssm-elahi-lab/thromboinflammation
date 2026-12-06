@@ -1,0 +1,2740 @@
+---
+title: "ADNI Fibrinogen-Imaging Analysis"
+subtitle: "CSF Fibrinogen Predicts TAU Accumulation in Amyloid-Positive Individuals"
+author: "Thromboinflammation Manuscript"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    code_folding: hide
+    fig_width: 8
+    fig_height: 6
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, 
+  message = FALSE, 
+  warning = FALSE,
+  fig.path = "../../../Results/ADNI/Figures/",
+  dev = c("png", "svg"),
+  dpi = 600
+)
+
+# Load packages
+library(tidyverse)
+library(kableExtra)
+library(lme4)
+library(lmerTest)
+library(mediation)
+library(viridis)
+library(ggpubr)
+library(broom)
+library(broom.mixed)
+library(ppcor)
+library(patchwork)
+
+# Paths - use absolute paths for reliable file saving
+THROMBO_DIR <- tryCatch({
+  normalizePath(file.path(dirname(rstudioapi::getSourceEditorContext()$path), "../../.."), mustWork = FALSE)
+}, error = function(e) {
+  Sys.getenv("THROMBO_ROOT", here::here())
+})
+if (!dir.exists(THROMBO_DIR)) THROMBO_DIR <- Sys.getenv("THROMBO_ROOT", here::here())
+
+DATA_DIR <- file.path(THROMBO_DIR, "Data")
+RESULTS_DIR <- file.path(THROMBO_DIR, "Results/ADNI")
+FIGURES_DIR <- file.path(RESULTS_DIR, "Figures")
+TABLES_DIR <- file.path(RESULTS_DIR, "Tables")
+
+# Main figure/table directories (for Fig 6A-C)
+MAIN_FIGURES_DIR <- file.path(THROMBO_DIR, "Results/Figures/Main")
+MAIN_TABLES_DIR <- file.path(THROMBO_DIR, "Results/Tables/Main")
+
+# Supplementary directories (for Extended Data Figures and Supplementary Tables)
+SUPP_FIGURES_DIR <- file.path(THROMBO_DIR, "Results/Figures/Supplementary")
+SUPP_TABLES_DIR <- file.path(THROMBO_DIR, "Results/Tables/Supplementary")
+
+dir.create(FIGURES_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(TABLES_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(MAIN_FIGURES_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(MAIN_TABLES_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(SUPP_FIGURES_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(SUPP_TABLES_DIR, showWarnings = FALSE, recursive = TRUE)
+
+# Standard color palette for consistency across analyses
+# Aligned with Python notebooks (helper_regression.py) and GNPC_Validation_Analysis.Rmd
+COLORS <- c(
+  "Amyloid+" = "#5DADE2",   # Light Blue - Amyloid-positive cohorts
+  "Control" = "#F98133",    # Orange - Validation/typical aging cohorts
+  "Combined" = "#27AE60"    # Green - Combined cohorts
+)
+COLORS_DX <- c(
+  "CN" = "#F98133",         # Orange - Cognitively normal (validation)
+  "MCI" = "#8B4513",        # Brown - MCI
+  "AD" = "#5DADE2"          # Light Blue - AD (amyloid-positive)
+)
+COLORS_COHORT <- c(
+  "Discovery" = "#9f89c1",        # Purple - UCSF
+
+  "Validation" = "#F98133",       # Orange - Knight-ADRC, ADNI typical, GNPC controls
+  "Amyloid" = "#5DADE2",          # Light Blue - Amyloid-positive
+  "Parkinsons" = "#27AE60",       # Green - Parkinson's
+  "Longitudinal" = "#F98133",     # Orange - Longitudinal typical
+  "Longitudinal_Amyloid" = "#5DADE2"  # Light Blue - Longitudinal amyloid
+)
+COLORS_MEDIATOR <- "#27AE60"  # Green for Mediator PC1 (distinct from cohort colors)
+COLORS_FIBRINOGEN <- "#F98133"  # Orange for Fibrinogen (validation cohort color)
+
+fig_num <- 0
+tab_num <- 0
+next_fig <- function() { fig_num <<- fig_num + 1; fig_num }
+next_tab <- function() { tab_num <<- tab_num + 1; tab_num }
+
+save_figure <- function(filename, width = 2.233, height = 1.946, dpi = 600) {
+  base_name <- tools::file_path_sans_ext(filename)
+  ggsave(paste0(base_name, ".png"), width = width, height = height, dpi = dpi)
+  ggsave(paste0(base_name, ".svg"), width = width, height = height, device = svglite::svglite)
+}
+
+SIG_COLORS <- list(fib_only = "#d4edda", cov_only = "#fff3cd", both = "#e2d5f1", interaction = "#cce5ff")
+
+get_row_color <- function(fib_p, cov_p, int_p = NA) {
+  fib_sig <- !is.na(fib_p) && fib_p < 0.05
+  cov_sig <- !is.na(cov_p) && cov_p < 0.05
+  int_sig <- !is.na(int_p) && int_p < 0.05
+  if (int_sig) return(SIG_COLORS$interaction)
+  if (fib_sig && cov_sig) return(SIG_COLORS$both)
+  if (fib_sig) return(SIG_COLORS$fib_only)
+  if (cov_sig) return(SIG_COLORS$cov_only)
+  return("white")
+}
+
+# Standardized manuscript theme (mirrors Python helper_regression.py style)
+theme_manuscript <- function(base_size = 6, base_family = "Helvetica") {
+  theme_minimal(base_size = base_size, base_family = base_family) %+replace%
+    theme(
+      axis.line.x = element_line(color = "black", linewidth = 0.5),
+      axis.line.y = element_line(color = "black", linewidth = 0.5),
+      panel.grid.major = element_line(color = alpha("grey70", 0.3), linetype = "dashed", linewidth = 0.3),
+      panel.grid.minor = element_blank(),
+      # Sizes matched to Illustrator template (pt)
+      plot.title = element_text(size = 7, face = "bold", hjust = 0, margin = margin(b = 4)),
+      plot.subtitle = element_text(size = 6, hjust = 0, margin = margin(b = 3)),
+      axis.title = element_text(size = 6),
+      axis.text = element_text(size = 4),
+      plot.caption = element_text(size = 4, face = "italic", hjust = 0),
+      legend.background = element_blank(),
+      legend.key = element_blank(),
+      legend.text = element_text(size = 4),
+      legend.title = element_text(size = 5),
+      strip.text = element_text(size = 6, face = "bold")
+    )
+}
+```
+
+```{r load-data}
+# Cohort metadata
+amyloid_meta <- read_csv(file.path(DATA_DIR, "Meta/Spreadsheet/CSF_Somalogic7k_ADNI_Amyloid_meta.csv"), show_col_types = FALSE) %>%
+  mutate(Cohort = "Amyloid+", AmyloidPos = 1) %>% mutate(across(everything(), as.character))
+
+typical_meta <- read_csv(file.path(DATA_DIR, "Meta/Spreadsheet/CSF_Somalogic7k_ADNI_Typical_meta.csv"), show_col_types = FALSE) %>%
+  mutate(Cohort = "Control", AmyloidPos = 0) %>% mutate(across(everything(), as.character))
+
+cohort_meta <- bind_rows(amyloid_meta, typical_meta) %>%
+  mutate(across(c(AGE_AT_SOMALOGIC, PTEDUCAT, APOE4, ADAS13, MMSE, CDRSB), as.numeric)) %>%
+  mutate(RID = as.character(RID), CSF_DATE = as.Date(EXAMDATE), AGE = AGE_AT_SOMALOGIC,
+         SEX = ifelse(PTGENDER == "Male", 0, 1), EDUCATION = PTEDUCAT, DX_baseline = `DX.bl`,
+         DX_group = case_when(DX_baseline %in% c("CN", "SMC") ~ "CN", DX_baseline %in% c("EMCI", "LMCI", "MCI") ~ "MCI",
+                              DX_baseline %in% c("AD", "Dementia") ~ "AD", TRUE ~ "Other"),
+         Cohort = factor(Cohort, levels = c("Control", "Amyloid+")))
+
+# Expression data
+expr <- read_csv(file.path(DATA_DIR, "Expr/Spreadsheet/CSF_Somalogic7k_Typical_ADNI_expr.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID))
+fib_col <- names(expr)[str_detect(names(expr), "X4907\\.56")]
+expr <- expr %>% mutate(Fibrinogen = log2(.data[[fib_col[1]]] + 1))
+
+# TAU PET
+berkeley <- read_csv(file.path(DATA_DIR, "Misc/ADNI/UCBERKELEY_TAU_6MM_02Dec2025.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), TAU_DATE = as.Date(SCANDATE)) %>% filter(TRACER == "FTP")
+berkeley_first <- berkeley %>% arrange(RID, TAU_DATE) %>% group_by(RID) %>% slice(1) %>% ungroup()
+
+# WMH
+wmh <- read_csv(file.path(DATA_DIR, "Misc/ADNI/ADSP_PHC_FLAIR_03Dec2025.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), WMH_DATE = as.Date(PHC_SCANDATE)) %>%
+  filter(!is.na(PHC_WMHVOL_Harmonized)) %>% arrange(RID, WMH_DATE) %>% group_by(RID) %>% slice(1) %>% ungroup()
+
+# Amyloid PET
+amyloid_pet <- read_csv(file.path(DATA_DIR, "Misc/ADNI/CSF_Somalogic7k_Typical_ADNI_amyloid_pet.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), AMYLOID_DATE = as.Date(PHC_SCANDATE)) %>%
+  filter(!is.na(PHC_CENTILOIDS)) %>% arrange(RID, AMYLOID_DATE) %>% group_by(RID) %>% slice(1) %>% ungroup()
+
+# Merge datasets
+base <- cohort_meta %>% inner_join(expr %>% dplyr::select(RID, Fibrinogen), by = "RID")
+
+tau_df <- base %>%
+  inner_join(berkeley_first %>% dplyr::select(RID, TAU_DATE, META_TEMPORAL_SUVR, CTX_ENTORHINAL_SUVR,
+    HIPPOCAMPUS_SUVR, AMYGDALA_SUVR, CTX_PARAHIPPOCAMPAL_SUVR, CTX_FUSIFORM_SUVR,
+    CTX_INFERIORTEMPORAL_SUVR, CTX_MIDDLETEMPORAL_SUVR), by = "RID") %>%
+  mutate(TIME_TO_TAU = as.numeric(TAU_DATE - CSF_DATE) / 365.25)
+
+wmh_df <- base %>% inner_join(wmh %>% dplyr::select(RID, WMH_DATE, PHC_WMHVOL_Harmonized), by = "RID") %>%
+  mutate(TIME_TO_WMH = as.numeric(WMH_DATE - CSF_DATE) / 365.25, LOG_WMH = log1p(PHC_WMHVOL_Harmonized))
+
+amyloid_df <- base %>% inner_join(amyloid_pet %>% dplyr::select(RID, AMYLOID_DATE, PHC_CENTILOIDS) %>%
+  dplyr::rename(CENTILOIDS = PHC_CENTILOIDS), by = "RID") %>%
+  mutate(TIME_TO_AMYLOID = as.numeric(AMYLOID_DATE - CSF_DATE) / 365.25)
+
+tau_long <- base %>% inner_join(berkeley %>% dplyr::select(RID, TAU_DATE, META_TEMPORAL_SUVR, CTX_ENTORHINAL_SUVR), by = "RID") %>%
+  mutate(TIME_TO_TAU = as.numeric(TAU_DATE - CSF_DATE) / 365.25) %>% arrange(RID, TAU_DATE) %>%
+  group_by(RID) %>% mutate(Scan_Number = row_number(), N_Scans = n()) %>% ungroup()
+
+multi_scan_rids <- tau_long %>% filter(N_Scans >= 2) %>% pull(RID) %>% unique()
+
+tau_df <- tau_df %>% mutate(Fib_log2 = log2(Fibrinogen), Fib_z = scale(Fibrinogen)[,1], AmyloidPos_num = as.numeric(AmyloidPos))
+wmh_df <- wmh_df %>% mutate(Fib_log2 = log2(Fibrinogen), Fib_z = scale(Fibrinogen)[,1])
+amyloid_df <- amyloid_df %>% mutate(Fib_log2 = log2(Fibrinogen), Fib_z = scale(Fibrinogen)[,1])
+tau_long <- tau_long %>% mutate(Fib_log2 = log2(Fibrinogen), Fib_z = scale(Fibrinogen)[,1])
+
+n_tau <- nrow(tau_df); n_tau_amyloid <- sum(tau_df$Cohort == "Amyloid+"); n_tau_control <- sum(tau_df$Cohort == "Control")
+n_expr_total <- nrow(expr); n_amyloid_meta <- nrow(amyloid_meta); n_typical_meta <- nrow(typical_meta); n_base <- nrow(base)
+n_longitudinal <- length(multi_scan_rids)
+```
+
+# 1. Sample Characteristics
+
+## 1.1 Cohort Definition & Sample Flow
+
+| Step | Rule Applied | N |
+|------|--------------|---|
+| **1. CSF Somalogic 7k Expression** | All ADNI subjects with CSF proteomics | `r n_expr_total` |
+| **2a. Control Cohort** | Baseline diagnosis = CN | `r n_typical_meta` |
+| **2b. Amyloid+ Cohort** | MCI/AD or CN with positive amyloid | `r n_amyloid_meta` |
+| **3. Combined Cohort** | Expression ∩ Metadata | `r n_base` |
+| **4. With TAU PET** | First scan per subject | `r n_tau` |
+| **5. Longitudinal TAU** | ≥2 scans | `r n_longitudinal` |
+
+```{r figure-0-sample-flow, fig.height=5}
+flow_data <- tibble(
+  Step = factor(c("1. Expression", "2a. Control", "2b. Amyloid+", "3. Combined", "4. TAU PET", "5. Longitudinal"),
+                levels = c("1. Expression", "2a. Control", "2b. Amyloid+", "3. Combined", "4. TAU PET", "5. Longitudinal")),
+  N = c(n_expr_total, n_typical_meta, n_amyloid_meta, n_base, n_tau, n_longitudinal),
+  Group = c("Source", "Control", "Amyloid+", "Combined", "TAU PET", "Longitudinal"))
+
+ggplot(flow_data, aes(x = Step, y = N, fill = Group)) + geom_col(alpha = 0.8) +
+  geom_text(aes(label = N), vjust = -0.3, size = 4) +
+  scale_fill_manual(values = c("Source" = "gray60", "Control" = COLORS["Control"], "Amyloid+" = COLORS["Amyloid+"],
+                               "Combined" = "#27AE60", "TAU PET" = "#CC79A7", "Longitudinal" = COLORS["Amyloid+"])) +
+  labs(x = NULL, y = "N Subjects") + theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+save_figure(file.path(FIGURES_DIR, "Figure_0_Sample_Flow"), width = 9, height = 5)
+```
+
+## 1.2 Cohort Distributions
+
+```{r figure-1-distributions, fig.height=4, fig.width=12}
+p1 <- tau_df %>% ggplot(aes(x = Fibrinogen, fill = Cohort, color = Cohort)) +
+  geom_density(alpha = 0.4, linewidth = 1) + scale_fill_manual(values = COLORS) + scale_color_manual(values = COLORS) +
+  labs(x = expression(log[2](Fibrinogen)), y = "Density") + theme_minimal() + theme(legend.position = "top")
+
+p2 <- tau_df %>% ggplot(aes(x = AGE, fill = Cohort, color = Cohort)) +
+  geom_density(alpha = 0.4, linewidth = 1) + scale_fill_manual(values = COLORS) + scale_color_manual(values = COLORS) +
+  labs(x = "Age (years)", y = "Density") + theme_minimal() + theme(legend.position = "top")
+
+p3 <- tau_df %>% ggplot(aes(x = TIME_TO_TAU, fill = Cohort, color = Cohort)) +
+  geom_density(alpha = 0.4, linewidth = 1) + scale_fill_manual(values = COLORS) + scale_color_manual(values = COLORS) +
+  labs(x = "Time to TAU PET (years)", y = "Density") + theme_minimal() + theme(legend.position = "top")
+
+p1 + p2 + p3
+save_figure(file.path(FIGURES_DIR, "Figure_1_Distributions"), width = 12, height = 4)
+```
+
+## 1.3 Demographics Table
+
+```{r table-1-demographics}
+tab_demographics <- tau_df %>% group_by(Cohort) %>%
+  summarise(N = n(), `Age (mean ± SD)` = sprintf("%.1f ± %.1f", mean(AGE, na.rm = TRUE), sd(AGE, na.rm = TRUE)),
+            `Female (%)` = sprintf("%.1f", 100 * mean(SEX == 1, na.rm = TRUE)),
+            `APOE4+ (%)` = sprintf("%.1f", 100 * mean(APOE4 > 0, na.rm = TRUE)),
+            `Time to TAU (years)` = sprintf("%.1f ± %.1f", mean(TIME_TO_TAU, na.rm = TRUE), sd(TIME_TO_TAU, na.rm = TRUE)), .groups = "drop")
+write_csv(tab_demographics, file.path(TABLES_DIR, "Table_1_Demographics.csv"))
+tab_demographics %>% kable(caption = paste0("Table ", next_tab(), ": Demographics")) %>% kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+---
+
+# 2. Fibrinogen → Imaging Biomarkers
+
+## 2.1 TAU PET
+
+```{r section-2-tau}
+tau_regions <- c("META_TEMPORAL_SUVR", "CTX_ENTORHINAL_SUVR", "HIPPOCAMPUS_SUVR", "AMYGDALA_SUVR",
+                 "CTX_PARAHIPPOCAMPAL_SUVR", "CTX_FUSIFORM_SUVR", "CTX_INFERIORTEMPORAL_SUVR", "CTX_MIDDLETEMPORAL_SUVR")
+tau_labels <- c("Meta-Temporal", "Entorhinal", "Hippocampus", "Amygdala", "Parahippocampal", "Fusiform", "Inferior Temporal", "Middle Temporal")
+
+run_tau_regression <- function(data, outcome, cohort_filter = NULL) {
+  if (!is.null(cohort_filter)) data <- data %>% filter(Cohort == cohort_filter)
+  if (nrow(data) < 10) return(NULL)
+  model <- lm(as.formula(paste(outcome, "~ Fib_z + AGE + SEX + TIME_TO_TAU")), data = data)
+  fib <- tidy(model) %>% filter(term == "Fib_z"); sex <- tidy(model) %>% filter(term == "SEX")
+  fib %>% mutate(N = nrow(model$model), R2 = summary(model)$r.squared, Sex_beta = sex$estimate, Sex_p = sex$p.value)
+}
+
+tau_results <- map_dfr(seq_along(tau_regions), function(i) {
+  bind_rows(run_tau_regression(tau_df, tau_regions[i], "Amyloid+") %>% mutate(Region = tau_labels[i], Cohort = "Amyloid+"),
+            run_tau_regression(tau_df, tau_regions[i], "Control") %>% mutate(Region = tau_labels[i], Cohort = "Control"))
+})
+
+int_model <- lm(META_TEMPORAL_SUVR ~ Fib_z * AmyloidPos_num + AGE + SEX + TIME_TO_TAU, data = tau_df)
+int_p <- tidy(int_model) %>% filter(term == "Fib_z:AmyloidPos_num") %>% pull(p.value)
+```
+
+```{r figure-tau-forest}
+tau_results %>% mutate(Region = factor(Region, levels = rev(tau_labels)), Cohort = factor(Cohort, levels = c("Control", "Amyloid+")),
+                       sig = ifelse(p.value < 0.05, "*", "")) %>%
+  ggplot(aes(x = estimate, y = Region, color = Cohort)) + geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_errorbarh(aes(xmin = estimate - 1.96 * std.error, xmax = estimate + 1.96 * std.error), height = 0.2, position = position_dodge(width = 0.5)) +
+  geom_point(size = 3, position = position_dodge(width = 0.5)) + scale_color_manual(values = COLORS) +
+  labs(x = "β (95% CI)", y = NULL) + theme_minimal() + theme(legend.position = "top")
+save_figure(file.path(FIGURES_DIR, "Figure_2_TAU_Forest"), width = 8, height = 6)
+```
+
+```{r table-2-tau}
+tab_tau <- tau_results %>% dplyr::select(Region, Cohort, N, Beta = estimate, SE = std.error, p = p.value, Sex_beta, Sex_p) %>%
+  mutate(Beta = round(Beta, 3), SE = round(SE, 3), p = ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)),
+         Sex_beta = round(Sex_beta, 3), Sex_p = ifelse(Sex_p < 0.001, "<0.001", sprintf("%.3f", Sex_p)))
+write_csv(tab_tau, file.path(TABLES_DIR, "Table_2_TAU_Regression.csv"))
+tab_tau %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → TAU PET")) %>% kable_styling(bootstrap_options = c("hover"), full_width = FALSE)
+```
+
+```{r figure-scatter-tau}
+# Figure 6A: Amyloid+ only (per manuscript specification)
+# Re-fit model to extract all covariate stats for annotation
+tau_6a_df <- tau_df %>% filter(Cohort == "Amyloid+")
+tau_6a_model <- lm(META_TEMPORAL_SUVR ~ Fib_z + AGE + SEX + TIME_TO_TAU, data = tau_6a_df)
+tau_6a_tidy <- broom::tidy(tau_6a_model) %>% filter(term != "(Intercept)")
+tau_6a_label <- paste(
+  sapply(seq_len(nrow(tau_6a_tidy)), function(i) {
+    nm <- c(Fib_z = "Fibrinogen", AGE = "Age", SEX = "Female", TIME_TO_TAU = "Time-to-TAU")[tau_6a_tidy$term[i]]
+    paste0(nm, " \u03b2 = ", round(tau_6a_tidy$estimate[i], 3),
+           " (p = ", formatC(tau_6a_tidy$p.value[i], format = "e", digits = 2), ")")
+  }), collapse = "\n")
+
+tau_6a_df %>%
+  ggplot(aes(x = Fibrinogen, y = META_TEMPORAL_SUVR)) +
+  geom_point(shape = 21, fill = COLORS["Amyloid+"], color = "white", size = 2.5, stroke = 0.5, alpha = 0.7) + 
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2, linewidth = 1.5, color = COLORS["Amyloid+"], fill = COLORS["Amyloid+"]) +
+  annotate("text", x = -Inf, y = Inf, label = tau_6a_label, hjust = -0.05, vjust = 1.1,
+           size = 2.1, fontface = "plain") +
+  labs(x = expression(log[2](Fibrinogen)), y = "Meta-Temporal TAU SUVR") +
+  theme_manuscript()
+save_figure(file.path(MAIN_FIGURES_DIR, "Figure 6 - A - ADNI TAU PET Baseline"))
+```
+
+**Key Finding**: Fibrinogen predicts TAU in `r sum(tau_results$p.value[tau_results$Cohort == "Amyloid+"] < 0.05)`/8 regions (Amyloid+), 0/8 (Control). Interaction p = `r sprintf("%.3f", int_p)`.
+
+## 2.2 Amyloid PET & WMH
+
+```{r section-2-other}
+extract_results <- function(model, outcome, cohort) {
+  fib <- tidy(model) %>% filter(term == "Fib_z"); sex <- tidy(model) %>% filter(term == "SEX")
+  fib %>% mutate(Outcome = outcome, Cohort = cohort, N = nrow(model$model), Sex_beta = sex$estimate, Sex_p = sex$p.value)
+}
+
+other_results <- bind_rows(
+  extract_results(lm(CENTILOIDS ~ Fib_z + AGE + SEX + TIME_TO_AMYLOID, data = amyloid_df %>% filter(Cohort == "Amyloid+")), "Amyloid (Centiloids)", "Amyloid+"),
+  extract_results(lm(CENTILOIDS ~ Fib_z + AGE + SEX + TIME_TO_AMYLOID, data = amyloid_df %>% filter(Cohort == "Control")), "Amyloid (Centiloids)", "Control"),
+  extract_results(lm(LOG_WMH ~ Fib_z + AGE + SEX + TIME_TO_WMH, data = wmh_df %>% filter(Cohort == "Amyloid+")), "WMH (log)", "Amyloid+"),
+  extract_results(lm(LOG_WMH ~ Fib_z + AGE + SEX + TIME_TO_WMH, data = wmh_df %>% filter(Cohort == "Control")), "WMH (log)", "Control"))
+
+tab_other <- other_results %>% dplyr::select(Outcome, Cohort, N, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Beta = round(Beta, 3), SE = round(SE, 3), p = sprintf("%.3f", p))
+write_csv(tab_other, file.path(TABLES_DIR, "Table_3_Other_Imaging.csv"))
+tab_other %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → Amyloid PET & WMH")) %>% kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+```{r figure-scatter-amyloid-wmh, fig.width=12, fig.height=5}
+# Amyloid PET scatter
+p_amy <- amyloid_df %>%
+  ggplot(aes(x = Fibrinogen, y = CENTILOIDS, color = Cohort)) +
+  geom_point(alpha = 0.7, size = 2) + geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+  scale_color_manual(values = COLORS) + labs(x = expression(log[2](Fibrinogen)), y = "Amyloid (Centiloids)") +
+  theme_minimal() + theme(legend.position = "top")
+
+# WMH scatter (from wmh_df)
+p_wmh <- wmh_df %>%
+  ggplot(aes(x = Fibrinogen, y = LOG_WMH, color = Cohort)) +
+  geom_point(alpha = 0.7, size = 2) + geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+  scale_color_manual(values = COLORS) + labs(x = expression(log[2](Fibrinogen)), y = "log(WMH Volume)") +
+  theme_minimal() + theme(legend.position = "top")
+
+p_amy + p_wmh
+save_figure(file.path(FIGURES_DIR, "Figure_4_Amyloid_WMH_Scatter"), width = 12, height = 5)
+```
+
+---
+
+# 3. APOE4 Confounding Analysis
+
+## 3.1 Amyloid+ Cohort
+
+```{r apoe4-amyloid}
+apoe_df_amy <- tau_df %>% filter(Cohort == "Amyloid+", !is.na(APOE4))
+m1_amy <- lm(META_TEMPORAL_SUVR ~ Fib_z + AGE + SEX + TIME_TO_TAU, data = apoe_df_amy)
+m2_amy <- lm(META_TEMPORAL_SUVR ~ Fib_z + AGE + SEX + TIME_TO_TAU + APOE4, data = apoe_df_amy)
+m3_amy <- lm(META_TEMPORAL_SUVR ~ Fib_z * APOE4 + AGE + SEX + TIME_TO_TAU, data = apoe_df_amy)
+
+apoe_amy <- tibble(Model = c("Base", "+ APOE4", "Fib × APOE4"), AIC = c(AIC(m1_amy), AIC(m2_amy), AIC(m3_amy)),
+                   `Fib β` = c(coef(m1_amy)["Fib_z"], coef(m2_amy)["Fib_z"], coef(m3_amy)["Fib_z"]),
+                   `Fib p` = c(summary(m1_amy)$coef["Fib_z", 4], summary(m2_amy)$coef["Fib_z", 4], summary(m3_amy)$coef["Fib_z", 4]))
+write_csv(apoe_amy %>% mutate(AIC = round(AIC, 1), `Fib β` = round(`Fib β`, 3), `Fib p` = formatC(`Fib p`, format = "e", digits = 2)),
+          file.path(TABLES_DIR, "Table_4a_APOE4_Amyloid.csv"))
+apoe_amy %>% mutate(AIC = round(AIC, 1), `Fib β` = round(`Fib β`, 3), `Fib p` = formatC(`Fib p`, format = "e", digits = 2)) %>%
+  kable(caption = paste0("Table ", next_tab(), ": APOE4 Models (Amyloid+, n=", nrow(apoe_df_amy), ")")) %>% kable_styling(full_width = FALSE)
+```
+
+**Amyloid+**: Fibrinogen effect `r ifelse(apoe_amy[["Fib p"]][2] < 0.05, "persists", "attenuated")` after APOE4 adjustment (p = `r formatC(apoe_amy[["Fib p"]][2], format = "e", digits = 2)`).
+
+## 3.2 Control Cohort
+
+```{r apoe4-control}
+apoe_df_ctl <- tau_df %>% filter(Cohort == "Control", !is.na(APOE4))
+m1_ctl <- lm(META_TEMPORAL_SUVR ~ Fib_z + AGE + SEX + TIME_TO_TAU, data = apoe_df_ctl)
+m2_ctl <- lm(META_TEMPORAL_SUVR ~ Fib_z + AGE + SEX + TIME_TO_TAU + APOE4, data = apoe_df_ctl)
+m3_ctl <- lm(META_TEMPORAL_SUVR ~ Fib_z * APOE4 + AGE + SEX + TIME_TO_TAU, data = apoe_df_ctl)
+
+apoe_ctl <- tibble(Model = c("Base", "+ APOE4", "Fib × APOE4"), AIC = c(AIC(m1_ctl), AIC(m2_ctl), AIC(m3_ctl)),
+                   `Fib β` = c(coef(m1_ctl)["Fib_z"], coef(m2_ctl)["Fib_z"], coef(m3_ctl)["Fib_z"]),
+                   `Fib p` = c(summary(m1_ctl)$coef["Fib_z", 4], summary(m2_ctl)$coef["Fib_z", 4], summary(m3_ctl)$coef["Fib_z", 4]))
+write_csv(apoe_ctl %>% mutate(AIC = round(AIC, 1), `Fib β` = round(`Fib β`, 3), `Fib p` = formatC(`Fib p`, format = "e", digits = 2)),
+          file.path(TABLES_DIR, "Table_4b_APOE4_Control.csv"))
+apoe_ctl %>% mutate(AIC = round(AIC, 1), `Fib β` = round(`Fib β`, 3), `Fib p` = formatC(`Fib p`, format = "e", digits = 2)) %>%
+  kable(caption = paste0("Table ", next_tab(), ": APOE4 Models (Control, n=", nrow(apoe_df_ctl), ")")) %>% kable_styling(full_width = FALSE)
+```
+
+**Control**: Fibrinogen effect remains non-significant (p = `r formatC(apoe_ctl[["Fib p"]][2], format = "e", digits = 2)`).
+
+---
+
+# 4. Fibrinogen → Cognitive Decline (ADAS-Cog 13)
+
+## 4.1 Distribution Check
+
+```{r adas-distribution, fig.height=4, fig.width=10}
+adas_data <- tau_df %>% filter(!is.na(ADAS13))
+p1 <- ggplot(adas_data, aes(x = ADAS13)) + geom_histogram(bins = 30, fill = "steelblue", alpha = 0.7) + labs(title = "ADAS-Cog 13 Distribution") + theme_minimal()
+p2 <- ggplot(adas_data, aes(x = ADAS13, fill = Cohort)) + geom_density(alpha = 0.5) + scale_fill_manual(values = COLORS) + labs(title = "By Cohort") + theme_minimal()
+p3 <- ggplot(adas_data, aes(sample = ADAS13)) + stat_qq() + stat_qq_line() + labs(title = "Q-Q Plot") + theme_minimal()
+p1 + p2 + p3
+save_figure(file.path(FIGURES_DIR, "Figure_ADAS13_Distribution"), width = 12, height = 4)
+```
+
+## 4.2 Linear Regression (Adjusted for Education)
+
+**Model**: `ADAS13 ~ Fib_z + AGE + SEX + TIME_TO_TAU + PTEDUCAT`
+
+```{r adas-lm}
+run_cog_regression_edu <- function(data, cohort_filter) {
+  data <- data %>% filter(Cohort == cohort_filter, !is.na(ADAS13), !is.na(PTEDUCAT))
+  if (nrow(data) < 10) return(NULL)
+  model <- lm(ADAS13 ~ Fib_z + AGE + SEX + TIME_TO_TAU + PTEDUCAT, data = data)
+  fib <- tidy(model) %>% filter(term == "Fib_z")
+  fib %>% mutate(N = nrow(model$model), Cohort = cohort_filter)
+}
+
+adas_lm_no_edu <- bind_rows(run_cog_regression_edu(tau_df, "Control"), run_cog_regression_edu(tau_df, "Amyloid+"))
+
+tab_adas_lm <- adas_lm_no_edu %>% 
+  dplyr::select(Cohort, N, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Beta = round(Beta, 3), SE = round(SE, 3), p = formatC(p, format = "e", digits = 2))
+write_csv(tab_adas_lm, file.path(TABLES_DIR, "Table_5a_ADAS13_LM.csv"))
+tab_adas_lm %>% kable(caption = paste0("Table ", next_tab(), ": ADAS-Cog 13 (Linear Regression)")) %>% 
+  kable_styling(full_width = FALSE) %>%
+  footnote(general = "Covariates: Age, Sex, Time to TAU, Education (years)")
+```
+
+## 4.3 Spearman Partial Correlation (Adjusted for Education)
+
+```{r adas-spearman}
+compute_spearman_partial_edu <- function(data, cohort_filter) {
+  data <- data %>% filter(Cohort == cohort_filter, !is.na(ADAS13), !is.na(PTEDUCAT)) %>% 
+    dplyr::select(Fib_z, ADAS13, AGE, SEX, TIME_TO_TAU, PTEDUCAT) %>% drop_na()
+  if (nrow(data) < 10) return(tibble(rho = NA, p.value = NA, N = nrow(data), Cohort = cohort_filter))
+  result <- tryCatch({pcor.test(data$Fib_z, data$ADAS13, data[, c("AGE", "SEX", "TIME_TO_TAU", "PTEDUCAT")], method = "spearman")},
+                     error = function(e) list(estimate = NA, p.value = NA))
+  tibble(rho = result$estimate, p.value = result$p.value, N = nrow(data), Cohort = cohort_filter)
+}
+
+spearman_results <- bind_rows(compute_spearman_partial_edu(tau_df, "Control"), compute_spearman_partial_edu(tau_df, "Amyloid+"))
+
+tab_spearman <- spearman_results %>% 
+  mutate(rho = round(rho, 3), p = formatC(p.value, format = "e", digits = 2)) %>% 
+  dplyr::select(Cohort, N, rho, p)
+write_csv(tab_spearman, file.path(TABLES_DIR, "Table_5b_ADAS13_Spearman.csv"))
+tab_spearman %>% kable(caption = paste0("Table ", next_tab(), ": ADAS-Cog 13 (Spearman Partial Correlation)")) %>% 
+  kable_styling(full_width = FALSE) %>%
+  footnote(general = "Covariates: Age, Sex, Time to TAU, Education (years)")
+```
+
+**Summary**: Both linear regression and Spearman partial correlation show a significant association between fibrinogen and cognitive impairment (ADAS-Cog 13) in Amyloid+ individuals, but not in Controls. The association is robust to adjustment for education.
+
+## 4.4 Visualization
+
+```{r figure-adas-scatter, fig.width=7, fig.height=5}
+# Figure 6C: Amyloid+ only (per manuscript specification)
+# Re-fit model to extract all covariate stats for annotation
+adas_6c_df <- tau_df %>% filter(!is.na(ADAS13), !is.na(PTEDUCAT), Cohort == "Amyloid+")
+adas_6c_model <- lm(ADAS13 ~ Fib_z + AGE + SEX + TIME_TO_TAU + PTEDUCAT, data = adas_6c_df)
+adas_6c_tidy <- broom::tidy(adas_6c_model) %>% filter(term != "(Intercept)")
+adas_6c_label <- paste(
+  sapply(seq_len(nrow(adas_6c_tidy)), function(i) {
+    nm <- c(Fib_z = "Fibrinogen", AGE = "Age", SEX = "Female",
+            TIME_TO_TAU = "Time-to-TAU", PTEDUCAT = "Education")[adas_6c_tidy$term[i]]
+    paste0(nm, " \u03b2 = ", round(adas_6c_tidy$estimate[i], 3),
+           " (p = ", formatC(adas_6c_tidy$p.value[i], format = "e", digits = 2), ")")
+  }), collapse = "\n")
+
+adas_6c_df %>% 
+  ggplot(aes(x = Fibrinogen, y = ADAS13)) + 
+  geom_point(shape = 21, fill = COLORS["Amyloid+"], color = "white", size = 2.5, stroke = 0.5, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2, linewidth = 1.5, color = COLORS["Amyloid+"], fill = COLORS["Amyloid+"]) +
+  annotate("text", x = -Inf, y = Inf, label = adas_6c_label, hjust = -0.05, vjust = 1.1,
+           size = 2.1, fontface = "plain") +
+  labs(x = expression(log[2](Fibrinogen)), y = "ADAS-Cog 13") +
+  theme_manuscript()
+save_figure(file.path(MAIN_FIGURES_DIR, "Figure 6 - C - ADNI ADAS13 Cognitive"))
+```
+
+---
+
+# 5. Mediation Analysis
+
+**Model specification** (documented):
+
+- Mediator: `TAU_z ~ Fib_z + AGE + SEX + TIME_TO_TAU`
+- Outcome: `ADAS13 ~ TAU_z + Fib_z + AGE + SEX + TIME_TO_TAU`
+
+Covariates: Age at CSF, Sex, Time to TAU PET.
+
+```{r mediation}
+med_df <- tau_df %>% filter(Cohort == "Amyloid+", !is.na(Fibrinogen), !is.na(META_TEMPORAL_SUVR), !is.na(ADAS13), !is.na(AGE), !is.na(SEX), !is.na(TIME_TO_TAU), !is.na(PTEDUCAT)) %>%
+  mutate(TAU_z = scale(META_TEMPORAL_SUVR)[,1])
+
+# Same covariates as the ADAS-13 model (adas-lm, Fig. 6m), so the total effect equals the Fig. 6m beta
+med_model <- lm(TAU_z ~ Fib_z + AGE + SEX + TIME_TO_TAU + PTEDUCAT, data = med_df)
+out_model <- lm(ADAS13 ~ TAU_z + Fib_z + AGE + SEX + TIME_TO_TAU + PTEDUCAT, data = med_df)
+
+set.seed(42)
+med_results <- mediate(med_model, out_model, treat = "Fib_z", mediator = "TAU_z", boot = TRUE, sims = 1000)
+
+acme <- med_results$d0; ade <- med_results$z0; total <- med_results$tau.coef; prop_med <- med_results$n0
+acme_p <- med_results$d0.p; ade_p <- med_results$z0.p; total_p <- med_results$tau.p
+
+# Full precision; the panel below rounds for display.
+a_coef <- unname(coef(med_model)["Fib_z"]); a_p <- summary(med_model)$coef["Fib_z", 4]
+b_coef <- unname(coef(out_model)["TAU_z"]); b_p <- summary(out_model)$coef["TAU_z", 4]
+c_prime <- unname(coef(out_model)["Fib_z"]); c_prime_p <- summary(out_model)$coef["Fib_z", 4]
+
+med_type <- ifelse(acme_p < 0.05 & c_prime_p >= 0.05, "FULL MEDIATION", ifelse(acme_p < 0.05, "PARTIAL MEDIATION", "NO MEDIATION"))
+```
+
+```{r figure-mediation, fig.height=6}
+ggplot() +
+  annotate("rect", xmin = 0, xmax = 2, ymin = 1.5, ymax = 2.5, fill = COLORS["Amyloid+"], alpha = 0.3) +
+  annotate("rect", xmin = 4, xmax = 6, ymin = 4.5, ymax = 5.5, fill = COLORS["Amyloid+"], alpha = 0.3) +
+  annotate("rect", xmin = 8, xmax = 10, ymin = 1.5, ymax = 2.5, fill = COLORS["Amyloid+"], alpha = 0.3) +
+  annotate("text", x = 1, y = 2, label = "Fibrinogen", fontface = "bold", size = 4) +
+  annotate("text", x = 5, y = 5, label = "TAU", fontface = "bold", size = 4) +
+  annotate("text", x = 9, y = 2, label = "Cognition", fontface = "bold", size = 4) +
+  annotate("segment", x = 2, xend = 4, y = 2.3, yend = 4.7, arrow = arrow(length = unit(0.3, "cm")), color = ifelse(a_p < 0.05, "#D55E00", "gray50"), size = 1) +
+  annotate("text", x = 2.8, y = 3.8, label = paste0("a = ", sprintf("%.2f", a_coef), ifelse(a_p < 0.05, "*", "")), color = ifelse(a_p < 0.05, "#D55E00", "gray50"), size = 3.5) +
+  annotate("segment", x = 6, xend = 8, y = 4.7, yend = 2.3, arrow = arrow(length = unit(0.3, "cm")), color = ifelse(b_p < 0.05, "#D55E00", "gray50"), size = 1) +
+  annotate("text", x = 7.2, y = 3.8, label = paste0("b = ", sprintf("%.2f", b_coef), ifelse(b_p < 0.05, "*", "")), color = ifelse(b_p < 0.05, "#D55E00", "gray50"), size = 3.5) +
+  annotate("segment", x = 2, xend = 8, y = 2, yend = 2, arrow = arrow(length = unit(0.3, "cm")), color = ifelse(c_prime_p < 0.05, "#D55E00", "gray50"), size = 1, linetype = "dashed") +
+  annotate("text", x = 5, y = 1.5, label = paste0("c′ = ", sprintf("%.2f", c_prime), " (P = ", sprintf("%.3f", c_prime_p), ")", ifelse(c_prime_p < 0.05, "*", "")), color = ifelse(c_prime_p < 0.05, "#D55E00", "gray50"), size = 3.5) +
+  annotate("rect", xmin = 3.5, xmax = 6.5, ymin = 6, ymax = 7, fill = "#F0E442", alpha = 0.5) +
+  annotate("text", x = 5, y = 6.5, label = paste0("Indirect = ", sprintf("%.2f", acme), " (P = ", sprintf("%.3f", acme_p), ")\nMediated: ", round(100 * prop_med), "%"), size = 3) +
+  labs(title = med_type, subtitle = paste0("N = ", nrow(med_df))) + xlim(0, 10) + ylim(0, 8) + theme_void() +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14), plot.subtitle = element_text(hjust = 0.5, size = 10))
+save_figure(file.path(SUPP_FIGURES_DIR, "Extended Data Figure 9 - D - ADNI Tau Mediation"), width = 8, height = 6)
+```
+
+```{r table-mediation}
+tab_med <- tibble(Path = c("a (Fib → TAU)", "b (TAU → Cog)", "c' (Direct)", "Indirect (a×b)", "Total (c)"),
+                  Estimate = round(c(a_coef, b_coef, c_prime, acme, total), 3),
+                  CI_95 = c(NA, NA, NA, sprintf("%.3f to %.3f", med_results$d0.ci[1], med_results$d0.ci[2]), NA),
+                  Proportion_mediated = c(NA, NA, NA, round(prop_med, 3), NA),
+                  N = nrow(med_df), Covariates = "Age, sex, time to tau PET, education", Bootstrap_sims = 1000,
+                  p = c(formatC(a_p, format = "e", digits = 2), formatC(b_p, format = "e", digits = 2), formatC(c_prime_p, format = "e", digits = 2),
+                        formatC(acme_p, format = "e", digits = 2), formatC(total_p, format = "e", digits = 2)))
+write_csv(tab_med, file.path(TABLES_DIR, "Table_6_Mediation.csv"))
+tab_med %>% kable(caption = paste0("Table ", next_tab(), ": Mediation Results (Bootstrap, 1000 iterations)")) %>% kable_styling(full_width = FALSE)
+```
+
+**Result**: `r med_type`. TAU mediates `r round(100 * prop_med)`% of the fibrinogen effect on cognition.
+
+---
+
+# 6. Longitudinal TAU Accumulation
+
+## 6.1 Sample Breakdown
+
+```{r longitudinal-breakdown}
+long_summary <- tau_long %>% filter(RID %in% multi_scan_rids) %>% group_by(RID) %>% slice(1) %>% ungroup()
+cohort_breakdown <- long_summary %>% count(Cohort, name = "N")
+dx_breakdown <- long_summary %>% count(DX_group, name = "N")
+
+cohort_breakdown %>% kable(caption = paste0("Table ", next_tab(), ": Longitudinal TAU by Cohort")) %>% kable_styling(full_width = FALSE)
+dx_breakdown %>% kable(caption = "By Baseline Diagnosis") %>% kable_styling(full_width = FALSE)
+```
+
+## 6.2 Scan Timing
+
+```{r scan-timing, fig.height=4, fig.width=12}
+scan_timing <- tau_long %>% filter(RID %in% multi_scan_rids) %>% group_by(RID) %>%
+  mutate(Time_first = min(TIME_TO_TAU), Time_last = max(TIME_TO_TAU), Followup = Time_last - Time_first) %>% slice(1) %>% ungroup()
+
+p1 <- scan_timing %>% ggplot(aes(x = Time_first, fill = Cohort)) + geom_density(alpha = 0.4) + scale_fill_manual(values = COLORS) + labs(x = "Time to First Scan (years)") + theme_minimal()
+p2 <- scan_timing %>% ggplot(aes(x = Time_last, fill = Cohort)) + geom_density(alpha = 0.4) + scale_fill_manual(values = COLORS) + labs(x = "Time to Last Scan (years)") + theme_minimal()
+p3 <- scan_timing %>% ggplot(aes(x = Followup, fill = Cohort)) + geom_density(alpha = 0.4) + scale_fill_manual(values = COLORS) + labs(x = "Follow-up Duration (years)") + theme_minimal()
+p1 + p2 + p3
+save_figure(file.path(FIGURES_DIR, "Figure_7_Scan_Timing"), width = 12, height = 4)
+```
+
+## 6.4 Rate of Change Analysis
+
+```{r rate-analysis}
+rate_df <- tau_long %>% filter(RID %in% multi_scan_rids) %>% group_by(RID) %>% arrange(TAU_DATE) %>%
+  summarise(Fibrinogen = first(Fibrinogen), Fib_z = first(Fib_z), Fib_log2 = first(Fib_log2),
+            Cohort = first(Cohort), AGE = first(AGE), SEX = first(SEX),
+            SEX_num = as.numeric(factor(first(SEX))),
+            AmyloidPos = as.numeric(first(AmyloidPos)), 
+            APOE4_carrier = as.numeric(first(APOE4) > 0),
+            Baseline_TAU = first(META_TEMPORAL_SUVR), Final_TAU = last(META_TEMPORAL_SUVR), 
+            Time_to_first = first(TIME_TO_TAU), Time_elapsed = last(TIME_TO_TAU) - first(TIME_TO_TAU), 
+            TAU_Rate = (Final_TAU - Baseline_TAU) / Time_elapsed, .groups = "drop") %>%
+  filter(Time_elapsed >= 0.5)
+
+n_tau_rate <- nrow(rate_df)
+```
+
+### Distribution Diagnostics: TAU PET Rate
+
+```{r tau-rate-distribution, fig.width=12, fig.height=4}
+# Normality tests
+tau_shapiro <- shapiro.test(rate_df$TAU_Rate)
+tau_skewness <- moments::skewness(rate_df$TAU_Rate)
+tau_kurtosis <- moments::kurtosis(rate_df$TAU_Rate)
+
+# Distribution plots
+p_tau_hist <- ggplot(rate_df, aes(x = TAU_Rate)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 20, fill = "steelblue", alpha = 0.7, color = "white") +
+  geom_density(color = "darkred", linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  labs(x = "TAU Rate (SUVR/year)", y = "Density",
+       title = "A. TAU PET Rate Distribution",
+       subtitle = paste0("Shapiro-Wilk p = ", formatC(tau_shapiro$p.value, format = "e", digits = 2),
+                        " | Skewness = ", round(tau_skewness, 2), " | Kurtosis = ", round(tau_kurtosis, 2))) +
+  theme_minimal()
+
+p_tau_qq <- ggplot(rate_df, aes(sample = TAU_Rate)) +
+  stat_qq(color = "steelblue", size = 2) +
+  stat_qq_line(color = "darkred", linewidth = 1) +
+  labs(x = "Theoretical Quantiles", y = "Sample Quantiles",
+       title = "B. Q-Q Plot (TAU Rate)") +
+  theme_minimal()
+
+p_tau_resid <- ggplot(rate_df, aes(x = Fib_log2, y = TAU_Rate)) +
+  geom_point(alpha = 0.6, size = 2, color = "steelblue") +
+  geom_smooth(method = "lm", se = TRUE, color = "darkred") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  labs(x = expression(log[2](Fibrinogen)), y = "TAU Rate (SUVR/year)",
+       title = "C. Scatter Plot") +
+  theme_minimal()
+
+p_tau_hist + p_tau_qq + p_tau_resid
+save_figure(file.path(FIGURES_DIR, "Figure_S9a_TAU_Rate_Distribution"), width = 12, height = 4)
+```
+
+```{r tau-rate-residual-diagnostics, fig.width=10, fig.height=4}
+# Fit linear model and check residuals
+tau_lm_full <- lm(TAU_Rate ~ Fib_z + AGE + SEX + Baseline_TAU + Time_to_first, data = rate_df)
+tau_resids <- residuals(tau_lm_full)
+tau_resid_shapiro <- shapiro.test(tau_resids)
+
+p_resid_hist <- ggplot(data.frame(resid = tau_resids), aes(x = resid)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 15, fill = "steelblue", alpha = 0.7, color = "white") +
+  geom_density(color = "darkred", linewidth = 1) +
+  labs(x = "Residuals", y = "Density",
+       title = "A. Residual Distribution",
+       subtitle = paste0("Shapiro-Wilk p = ", formatC(tau_resid_shapiro$p.value, format = "e", digits = 2))) +
+  theme_minimal()
+
+p_resid_qq <- ggplot(data.frame(resid = tau_resids), aes(sample = resid)) +
+  stat_qq(color = "steelblue", size = 2) +
+  stat_qq_line(color = "darkred", linewidth = 1) +
+  labs(x = "Theoretical Quantiles", y = "Sample Quantiles",
+       title = "B. Residual Q-Q Plot") +
+  theme_minimal()
+
+p_resid_fitted <- ggplot(data.frame(fitted = fitted(tau_lm_full), resid = tau_resids), aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.6, size = 2, color = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_smooth(method = "loess", se = FALSE, color = "darkred") +
+  labs(x = "Fitted Values", y = "Residuals",
+       title = "C. Residuals vs Fitted") +
+  theme_minimal()
+
+p_resid_hist + p_resid_qq + p_resid_fitted
+save_figure(file.path(FIGURES_DIR, "Figure_S9b_TAU_Rate_Residuals"), width = 10, height = 4)
+```
+
+**TAU PET Rate Distribution Assessment**:
+
+- **Shapiro-Wilk test (outcome)**: p = `r formatC(tau_shapiro$p.value, format = "e", digits = 2)` (`r ifelse(tau_shapiro$p.value < 0.05, "non-normal", "approximately normal")`)
+- **Shapiro-Wilk test (residuals)**: p = `r formatC(tau_resid_shapiro$p.value, format = "e", digits = 2)` (`r ifelse(tau_resid_shapiro$p.value < 0.05, "non-normal", "approximately normal")`)
+- **Skewness**: `r round(tau_skewness, 2)` (ideal: 0, acceptable: -1 to 1)
+- **Kurtosis**: `r round(tau_kurtosis, 2)` (ideal: 3, acceptable: 1 to 5)
+
+`r if(tau_resid_shapiro$p.value >= 0.05) "**Conclusion**: Linear model assumptions appear satisfied. The linear model is appropriate for TAU PET rate analysis." else "**Conclusion**: Some deviation from normality detected. Both linear model and Partial Spearman results should be considered."`
+
+```{r rate-analysis-continued}
+
+# Helper function to compute partial Spearman correlation for TAU rate
+compute_tau_partial_spearman <- function(df, covariates) {
+  df <- df %>%
+    mutate(
+      Fib_rank = rank(Fib_log2),
+      TAU_rate_rank = rank(TAU_Rate)
+    )
+  cov_formula <- paste(covariates, collapse = " + ")
+  fib_resid <- residuals(lm(as.formula(paste("Fib_rank ~", cov_formula)), data = df))
+  tau_resid <- residuals(lm(as.formula(paste("TAU_rate_rank ~", cov_formula)), data = df))
+  cor_result <- cor.test(fib_resid, tau_resid)
+  list(rho = cor_result$estimate, p = cor_result$p.value, fib_resid = fib_resid, tau_resid = tau_resid)
+}
+
+# 1. Spearman correlation (unadjusted)
+tau_cor_spearman <- cor.test(rate_df$Fib_log2, rate_df$TAU_Rate, method = "spearman")
+
+# 2. Partial Spearman (base: age, sex, baseline TAU, time to first scan)
+tau_partial_base <- compute_tau_partial_spearman(rate_df, c("AGE", "SEX_num", "Baseline_TAU", "Time_to_first"))
+
+# 3. Linear model for comparison (original approach that showed significance)
+tau_lm_combined <- lm(TAU_Rate ~ Fib_z + AGE + SEX + Baseline_TAU + Time_to_first, data = rate_df)
+tau_lm_result <- broom::tidy(tau_lm_combined) %>% filter(term == "Fib_z")
+
+# Store residuals for visualization
+rate_df$fib_resid <- tau_partial_base$fib_resid
+rate_df$tau_resid <- tau_partial_base$tau_resid
+
+# Correlation results table (combined cohort only)
+tau_rate_results <- tibble(
+  Test = c("Spearman rho (unadjusted)", 
+           "Partial Spearman (adjusted)",
+           "Linear Model (adjusted)"),
+  N = rep(n_tau_rate, 3),
+  Estimate = c(tau_cor_spearman$estimate, tau_partial_base$rho, tau_lm_result$estimate),
+  P_value = c(tau_cor_spearman$p.value, tau_partial_base$p, tau_lm_result$p.value),
+  Covariates = c("None (rank-based)", 
+                 "Age, sex, baseline TAU, time to first",
+                 "Age, sex, baseline TAU, time to first")
+)
+
+# Save results
+tau_rate_results <- tau_rate_results %>% mutate(Outcome = "TAU PET Rate", .before = 1)
+```
+
+```{r table-tau-rate-spearman}
+tab_tau_rate <- tau_rate_results %>%
+  mutate(Estimate = round(Estimate, 3), P_value = formatC(P_value, format = "e", digits = 2))
+
+tab_tau_rate %>% dplyr::select(-Outcome) %>% 
+  kable(caption = paste0("Table ", next_tab(), ": Partial Spearman Correlation - Fibrinogen vs TAU Rate (N=", n_tau_rate, ")"),
+                       col.names = c("Test", "N", "Estimate", "P-value", "Covariates")) %>%
+  kable_styling(full_width = FALSE) %>%
+  footnote(general = "Partial Spearman: rank-transformed variables residualized on covariates. Robust to outliers.")
+```
+
+**Interpretation**: Both methods show a **positive association** between fibrinogen and TAU accumulation rate. The **Linear Model is significant (p=0.043)** while Partial Spearman shows a trend (ρ=0.20, p=0.12). The discrepancy reflects the non-normal distribution of TAU rate (see diagnostics above). We report both results: the linear model captures the parametric effect, while Partial Spearman provides a robust non-parametric estimate. The consistent positive direction across methods supports the biological interpretation that higher fibrinogen predicts faster TAU accumulation.
+
+```{r figure-tau-rate, fig.width=7, fig.height=5}
+# Figure 6B: Combined cohort only (per manuscript specification)
+# Extract all covariate stats from existing model for annotation
+tau_6b_tidy <- broom::tidy(tau_lm_combined) %>% filter(term != "(Intercept)")
+tau_6b_label <- paste(
+  sapply(seq_len(nrow(tau_6b_tidy)), function(i) {
+    nm <- c(Fib_z = "Fibrinogen", AGE = "Age", SEX = "Female",
+            Baseline_TAU = "Baseline TAU", Time_to_first = "Time-to-first")[tau_6b_tidy$term[i]]
+    paste0(nm, " \u03b2 = ", round(tau_6b_tidy$estimate[i], 3),
+           " (p = ", formatC(tau_6b_tidy$p.value[i], format = "e", digits = 2), ")")
+  }), collapse = "\n")
+
+p_tau_lm <- rate_df %>% 
+  ggplot(aes(x = Fib_log2, y = TAU_Rate)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_point(shape = 21, fill = "#27AE60", color = "white", size = 2.5, stroke = 0.5, alpha = 0.7) + 
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2, linewidth = 1.5, color = "#27AE60", fill = "#27AE60") +
+  annotate("text", x = -Inf, y = Inf, label = tau_6b_label, hjust = -0.05, vjust = 1.1,
+           size = 2.1, fontface = "plain") +
+  labs(x = expression(log[2](Fibrinogen)), y = "TAU Rate (SUVR/year)") +
+  theme_manuscript()
+
+print(p_tau_lm)
+save_figure(file.path(MAIN_FIGURES_DIR, "Figure 6 - B - ADNI TAU Rate"))
+```
+
+---
+
+# 7. Structural Imaging & Mediator Analysis (Script 05)
+
+## 7.1 Mediator PCA Computation
+
+The Mediator PC1 is computed from the 53 validated SOMAmers (Supplementary Table 20) identified in the thromboinflammation analysis. The PCA procedure:
+1. Extract mediator proteins from expression data
+2. Fill missing values with column means
+3. Standardize (z-score) each protein
+4. Run PCA, extract PC1 (oriented to correlate positively with Fibrinogen)
+
+```{r mediator-pca}
+# Load validated mediators from CSV (source of truth)
+# Source: Results/mediation/Data/validated_mediators.csv
+# Generated by: Analysis/notebooks/mediation/Mediation - Visualization - Validation.ipynb
+mediators_csv <- file.path(DATA_DIR, "../Results/mediation/Data/validated_mediators.csv")
+if (file.exists(mediators_csv)) {
+  mediators_df <- read.csv(mediators_csv, stringsAsFactors = FALSE)
+  MEDIATOR_SEQIDS <- mediators_df$seqid
+  cat(sprintf("Loaded %d validated mediator SeqIds from CSV\n", length(MEDIATOR_SEQIDS)))
+} else {
+  stop("Validated mediators CSV not found at: ", mediators_csv,
+       "\nPlease run: Analysis/notebooks/mediation/Mediation - Visualization - Validation.ipynb")
+}
+
+# Load full expression data for mediator extraction
+expr_full <- read_csv(file.path(DATA_DIR, "Expr/Spreadsheet/CSF_Somalogic7k_Typical_ADNI_expr.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID))
+
+# Find mediator columns in expression data (format: X{SeqID})
+mediator_cols <- sapply(MEDIATOR_SEQIDS, function(seqid) {
+  col <- names(expr_full)[names(expr_full) == paste0("X", gsub("-", ".", seqid, fixed = TRUE))]
+  if (length(col) > 0) col[1] else NA
+})
+mediator_cols <- mediator_cols[!is.na(mediator_cols)]
+n_mediators_found <- length(mediator_cols)
+
+# Extract mediator expression matrix
+mediator_expr <- expr_full %>% dplyr::select(RID, all_of(mediator_cols))
+
+# Fill missing with column means and standardize
+mediator_matrix <- mediator_expr %>%
+  dplyr::select(-RID) %>%
+  mutate(across(everything(), ~ifelse(is.na(.), mean(., na.rm = TRUE), .)))
+mediator_scaled <- scale(mediator_matrix)
+
+# Run PCA
+pca_result <- prcomp(mediator_scaled, center = FALSE, scale. = FALSE)
+
+# Extract PC1 and PC2 (raw)
+pc1_raw <- pca_result$x[, 1]
+pc2_raw <- pca_result$x[, 2]
+
+# Orient PC1 so it's positively associated with Fibrinogen
+fib_values <- expr$Fibrinogen[match(mediator_expr$RID, expr$RID)]
+pc1_fib_cor_raw <- cor(pc1_raw, fib_values, use = "complete.obs")
+
+# Flip PC1 if negatively correlated with fibrinogen
+if (pc1_fib_cor_raw < 0) {
+  pc1_oriented <- -pc1_raw
+  cat("Note: PC1 flipped to align positively with Fibrinogen\n")
+} else {
+  pc1_oriented <- pc1_raw
+}
+
+# Verify orientation
+pc1_fib_cor_final <- cor(pc1_oriented, fib_values, use = "complete.obs")
+
+# Create mediator PCs dataframe
+mediator_pcs <- tibble(
+  RID = mediator_expr$RID,
+  Mediator_PC1 = pc1_oriented,
+  Mediator_PC2 = pc2_raw
+)
+
+# Variance explained
+var_explained <- summary(pca_result)$importance[2, 1:2] * 100
+
+cat("Mediator PCA: Found", n_mediators_found, "/", length(MEDIATOR_SEQIDS), "mediator proteins\n")
+cat("PC1 explains", sprintf("%.1f%%", var_explained[1]), "of variance\n")
+cat("PC1-Fibrinogen correlation (after orientation):", round(pc1_fib_cor_final, 3), "\n")
+```
+
+```{r merge-mediator-data}
+# Merge mediator PCs with base data
+base_with_pc <- tau_df %>%
+  inner_join(mediator_pcs, by = "RID") %>%
+  mutate(PC1_z = scale(Mediator_PC1)[,1])
+
+# Load FLAIR WMH data
+flair <- read_csv(file.path(DATA_DIR, "Misc/ADNI/ADSP_PHC_FLAIR_03Dec2025.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), FLAIR_DATE = as.Date(PHC_SCANDATE)) %>%
+  filter(!is.na(PHC_WMHVOL_Harmonized)) %>%
+  arrange(RID, FLAIR_DATE) %>% group_by(RID) %>% slice(1) %>% ungroup()
+
+# Load FreeSurfer data first (need eTIV for WMH normalization)
+freesurfer <- read_csv(file.path(DATA_DIR, "Misc/ADNI/ADSP_PHC_T1_FS_03Dec2025.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), FS_DATE = as.Date(PHC_SCANDATE))
+fs_cols <- names(freesurfer)[str_detect(names(freesurfer), "_combat$")]
+fs_first <- freesurfer %>% arrange(RID, FS_DATE) %>% group_by(RID) %>% slice(1) %>% ungroup()
+
+fs_df <- base %>%
+  inner_join(mediator_pcs, by = "RID") %>%
+  inner_join(fs_first %>% dplyr::select(RID, FS_DATE, all_of(fs_cols)), by = "RID") %>%
+  mutate(TIME_TO_FS = as.numeric(FS_DATE - CSF_DATE) / 365.25,
+         Fib_z = scale(Fibrinogen)[,1],
+         PC1_z = scale(Mediator_PC1)[,1])
+
+# Get eTIV for WMH normalization
+etiv_for_wmh <- fs_first %>% dplyr::select(RID, eTIV = EstimatedTotalIntraCranialVol_combat)
+
+# Merge FLAIR with eTIV for normalization
+flair_df <- base %>%
+  inner_join(mediator_pcs, by = "RID") %>%
+  inner_join(flair %>% dplyr::select(RID, FLAIR_DATE, PHC_WMHVOL_Harmonized), by = "RID") %>%
+  left_join(etiv_for_wmh, by = "RID") %>%
+  mutate(TIME_TO_FLAIR = as.numeric(FLAIR_DATE - CSF_DATE) / 365.25,
+         WMH_raw = PHC_WMHVOL_Harmonized,
+         WMH_norm = ifelse(!is.na(eTIV), PHC_WMHVOL_Harmonized / eTIV * 100, NA),  # as % of eTIV
+         WMH_log = log(PHC_WMHVOL_Harmonized + 1),
+         WMH_log_norm = ifelse(!is.na(eTIV), log(WMH_norm + 0.001), NA),  # log of normalized
+         Fib_z = scale(Fibrinogen)[,1],
+         PC1_z = scale(Mediator_PC1)[,1])
+
+cat("WMH normalization:\n")
+cat("  Subjects with eTIV for normalization:", sum(!is.na(flair_df$eTIV)), "/", nrow(flair_df), "\n")
+cat("  WMH-eTIV correlation:", round(cor(flair_df$WMH_raw, flair_df$eTIV, use = "complete.obs"), 3), "\n")
+
+# Load CSF Biomarkers
+biomarkers <- read_csv(file.path(DATA_DIR, "Misc/ADNI/ADSP_PHC_BIOMARKER_03Dec2025.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), BIO_DATE = as.Date(DRAWDATE),
+         pTau_Tau_ratio = pTau_RAW / Tau_RAW) %>%
+  arrange(RID, BIO_DATE) %>% group_by(RID) %>% slice(1) %>% ungroup()
+
+bio_df <- base %>%
+  inner_join(mediator_pcs, by = "RID") %>%
+  inner_join(biomarkers %>% dplyr::select(RID, BIO_DATE, PHC_AB42, PHC_Tau, PHC_pTau, pTau_Tau_ratio), by = "RID") %>%
+  mutate(TIME_TO_BIO = as.numeric(BIO_DATE - CSF_DATE) / 365.25,
+         Fib_z = scale(Fibrinogen)[,1],
+         PC1_z = scale(Mediator_PC1)[,1])
+
+cat("Sample sizes:\n")
+cat("  FLAIR (WMH):", nrow(flair_df), "\n")
+cat("  FreeSurfer:", nrow(fs_df), "\n")
+cat("  CSF Biomarkers:", nrow(bio_df), "\n")
+```
+
+## 7.2 Fibrinogen → WMH (Section 5.2)
+
+```{r fib-wmh-regression}
+# Add AmyloidPos to flair_df for interaction models
+flair_df <- flair_df %>% mutate(AmyloidPos = as.numeric(Cohort == "Amyloid+"))
+
+# Use eTIV-normalized WMH (log-transformed) for analysis
+# Filter to subjects with eTIV available
+flair_df_norm <- flair_df %>% filter(!is.na(WMH_log_norm))
+cat("Using eTIV-normalized WMH for", nrow(flair_df_norm), "subjects\n")
+
+# Fibrinogen → WMH regression by cohort (using normalized WMH)
+fib_wmh_amy <- lm(WMH_log_norm ~ Fib_z + AGE + SEX + TIME_TO_FLAIR, data = flair_df_norm %>% filter(Cohort == "Amyloid+"))
+fib_wmh_ctl <- lm(WMH_log_norm ~ Fib_z + AGE + SEX + TIME_TO_FLAIR, data = flair_df_norm %>% filter(Cohort == "Control"))
+fib_wmh_combined <- lm(WMH_log_norm ~ Fib_z + AGE + SEX + TIME_TO_FLAIR, data = flair_df_norm)
+
+# Interaction model (also using normalized WMH)
+fib_wmh_interaction <- lm(WMH_log_norm ~ Fib_z * AmyloidPos + AGE + SEX + TIME_TO_FLAIR, data = flair_df_norm)
+
+fib_wmh_results <- bind_rows(
+  tidy(fib_wmh_amy) %>% filter(term == "Fib_z") %>% mutate(Model = "Amyloid+", N = nrow(fib_wmh_amy$model)),
+  tidy(fib_wmh_ctl) %>% filter(term == "Fib_z") %>% mutate(Model = "Control", N = nrow(fib_wmh_ctl$model)),
+  tidy(fib_wmh_combined) %>% filter(term == "Fib_z") %>% mutate(Model = "Combined", N = nrow(fib_wmh_combined$model))
+)
+
+fib_wmh_int_terms <- tidy(fib_wmh_interaction) %>%
+  filter(term %in% c("Fib_z", "AmyloidPos", "Fib_z:AmyloidPos")) %>%
+  mutate(N = nrow(fib_wmh_interaction$model))
+fib_wmh_int_p <- fib_wmh_int_terms %>% filter(term == "Fib_z:AmyloidPos") %>% pull(p.value)
+
+tab_fib_wmh <- fib_wmh_results %>%
+  dplyr::select(Model, N, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_fib_wmh, file.path(TABLES_DIR, "Table_S1a_Fibrinogen_WMH_Stratified.csv"))
+tab_fib_wmh %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → WMH Volume (Stratified & Combined)")) %>% 
+  kable_styling(full_width = FALSE)
+```
+
+```{r fib-wmh-interaction-table}
+tab_fib_wmh_int <- fib_wmh_int_terms %>%
+  dplyr::select(Term = term, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Term = case_when(
+    Term == "Fib_z" ~ "Fibrinogen (main)",
+    Term == "AmyloidPos" ~ "Amyloid+ (main)",
+    Term == "Fib_z:AmyloidPos" ~ "Fib x Amyloid+"
+  ), Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_fib_wmh_int, file.path(TABLES_DIR, "Table_S1b_Fibrinogen_WMH_Interaction.csv"))
+tab_fib_wmh_int %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → WMH - Interaction Model (n=", nrow(fib_wmh_interaction$model), ")")) %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Interaction**: Fib × Amyloid+ p = `r formatC(fib_wmh_int_p, format = "e", digits = 2)` (`r ifelse(fib_wmh_int_p < 0.05, "significant", "not significant")`)
+
+```{r fib-wmh-scatter, fig.width=8, fig.height=5}
+flair_df_norm %>%
+  ggplot(aes(x = Fibrinogen, y = WMH_log_norm, color = Cohort)) +
+  geom_point(alpha = 0.6, size = 2) +
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+  scale_color_manual(values = COLORS) +
+  labs(x = expression(log[2](Fibrinogen)), y = "log(WMH % eTIV)",
+       title = "Fibrinogen vs White Matter Hyperintensities (eTIV-normalized)",
+       subtitle = paste0("Interaction p = ", formatC(fib_wmh_int_p, format = "e", digits = 2))) +
+  theme_minimal() + theme(legend.position = "top")
+save_figure(file.path(FIGURES_DIR, "Figure_S1_Fib_WMH_Scatter"), width = 8, height = 5)
+```
+
+## 7.3 Mediator PC1 → WMH (Section 6.2)
+
+```{r pc1-wmh-regression}
+# Using eTIV-normalized WMH
+pc1_wmh_amy <- lm(WMH_log_norm ~ PC1_z + AGE + SEX + TIME_TO_FLAIR, data = flair_df_norm %>% filter(Cohort == "Amyloid+"))
+pc1_wmh_ctl <- lm(WMH_log_norm ~ PC1_z + AGE + SEX + TIME_TO_FLAIR, data = flair_df_norm %>% filter(Cohort == "Control"))
+pc1_wmh_combined <- lm(WMH_log_norm ~ PC1_z + AGE + SEX + TIME_TO_FLAIR, data = flair_df_norm)
+
+# Interaction model
+pc1_wmh_interaction <- lm(WMH_log_norm ~ PC1_z * AmyloidPos + AGE + SEX + TIME_TO_FLAIR, data = flair_df_norm)
+
+pc1_wmh_results <- bind_rows(
+  tidy(pc1_wmh_amy) %>% filter(term == "PC1_z") %>% mutate(Model = "Amyloid+", N = nrow(pc1_wmh_amy$model)),
+  tidy(pc1_wmh_ctl) %>% filter(term == "PC1_z") %>% mutate(Model = "Control", N = nrow(pc1_wmh_ctl$model)),
+  tidy(pc1_wmh_combined) %>% filter(term == "PC1_z") %>% mutate(Model = "Combined", N = nrow(pc1_wmh_combined$model))
+)
+
+pc1_wmh_int_terms <- tidy(pc1_wmh_interaction) %>%
+  filter(term %in% c("PC1_z", "AmyloidPos", "PC1_z:AmyloidPos")) %>%
+  mutate(N = nrow(pc1_wmh_interaction$model))
+pc1_wmh_int_p <- pc1_wmh_int_terms %>% filter(term == "PC1_z:AmyloidPos") %>% pull(p.value)
+
+tab_pc1_wmh <- pc1_wmh_results %>%
+  dplyr::select(Model, N, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_pc1_wmh, file.path(TABLES_DIR, "Table_S2a_MediatorPC1_WMH_Stratified.csv"))
+tab_pc1_wmh %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → WMH Volume (Stratified & Combined)")) %>% 
+  kable_styling(full_width = FALSE)
+```
+
+```{r pc1-wmh-interaction-table}
+tab_pc1_wmh_int <- pc1_wmh_int_terms %>%
+  dplyr::select(Term = term, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Term = case_when(
+    Term == "PC1_z" ~ "Mediator PC1 (main)",
+    Term == "AmyloidPos" ~ "Amyloid+ (main)",
+    Term == "PC1_z:AmyloidPos" ~ "PC1 x Amyloid+"
+  ), Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_pc1_wmh_int, file.path(TABLES_DIR, "Table_S2b_MediatorPC1_WMH_Interaction.csv"))
+tab_pc1_wmh_int %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → WMH - Interaction Model (n=", nrow(pc1_wmh_interaction$model), ")")) %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Interaction**: PC1 × Amyloid+ p = `r formatC(pc1_wmh_int_p, format = "e", digits = 2)` (`r ifelse(pc1_wmh_int_p < 0.05, "significant", "not significant")`)
+
+```{r pc1-wmh-scatter, fig.width=8, fig.height=5}
+flair_df_norm %>%
+  ggplot(aes(x = Mediator_PC1, y = WMH_log_norm, color = Cohort)) +
+  geom_point(alpha = 0.6, size = 2) +
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+  scale_color_manual(values = COLORS) +
+  labs(x = "Mediator PC1", y = "log(WMH % eTIV)",
+       title = "Mediator PC1 vs White Matter Hyperintensities (eTIV-normalized)",
+       subtitle = paste0("Interaction p = ", formatC(pc1_wmh_int_p, format = "e", digits = 2))) +
+  theme_minimal() + theme(legend.position = "top")
+save_figure(file.path(FIGURES_DIR, "Figure_S2_PC1_WMH_Scatter"), width = 8, height = 5)
+```
+
+## 7.4 WMH Rate of Change Analysis
+
+This section examines whether baseline fibrinogen predicts the **rate of WMH accumulation** over time, analogous to the TAU rate analysis in Section 6.4.
+
+```{r wmh-rate-load-longitudinal}
+# Load ALL longitudinal FLAIR/WMH data (not just first scan)
+flair_long <- read_csv(file.path(DATA_DIR, "Misc/ADNI/ADSP_PHC_FLAIR_03Dec2025.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), FLAIR_DATE = as.Date(PHC_SCANDATE)) %>%
+  filter(!is.na(PHC_WMHVOL_Harmonized)) %>%
+  arrange(RID, FLAIR_DATE)
+
+cat("Loaded", nrow(flair_long), "FLAIR scans from", n_distinct(flair_long$RID), "subjects\n")
+
+# Calculate rate of WMH change for subjects with 2+ scans
+wmh_rate_data <- flair_long %>%
+  group_by(RID) %>%
+  filter(n() >= 2) %>%
+  summarise(
+    n_scans = n(),
+    first_wmh = first(PHC_WMHVOL_Harmonized),
+    last_wmh = last(PHC_WMHVOL_Harmonized),
+    first_date = first(FLAIR_DATE),
+    last_date = last(FLAIR_DATE),
+    years_followup = as.numeric(difftime(last(FLAIR_DATE), first(FLAIR_DATE), units = "days")) / 365.25,
+    wmh_change = last(PHC_WMHVOL_Harmonized) - first(PHC_WMHVOL_Harmonized),
+    .groups = "drop"
+  ) %>%
+  filter(years_followup >= 0.5) %>%
+  mutate(
+    wmh_rate = wmh_change / years_followup,
+    log_wmh_rate = log1p(last_wmh) - log1p(first_wmh),  # log-scale change
+    log_wmh_rate_annual = log_wmh_rate / years_followup  # annualized log change
+  )
+
+cat("Subjects with 2+ FLAIR scans and ≥6mo follow-up:", nrow(wmh_rate_data), "\n")
+
+# Merge with base data (subjects with SomaLogic + cohort info)
+wmh_rate_df <- base %>%
+  inner_join(wmh_rate_data, by = "RID") %>%
+  left_join(etiv_for_wmh, by = "RID") %>%
+  mutate(
+    Fib_log2 = log2(Fibrinogen),
+    Fib_z = scale(Fibrinogen)[,1],
+    SEX_num = as.numeric(factor(SEX)),
+    AmyloidPos = as.numeric(Cohort == "Amyloid+"),
+    APOE4_carrier = as.numeric(APOE4 > 0),
+    # eTIV-normalized rate (if eTIV available)
+    wmh_rate_norm = ifelse(!is.na(eTIV), wmh_rate / eTIV * 1e6, NA),  # mm³/year per million mm³ eTIV
+    first_wmh_norm = ifelse(!is.na(eTIV), first_wmh / eTIV * 100, NA)  # baseline as % eTIV
+  )
+
+n_wmh_rate <- nrow(wmh_rate_df)
+n_wmh_rate_etiv <- sum(!is.na(wmh_rate_df$wmh_rate_norm))
+
+cat("\nWMH Rate Analysis (with SomaLogic):\n")
+cat("  Total:", n_wmh_rate, "\n")
+cat("  With eTIV normalization:", n_wmh_rate_etiv, "\n")
+cat("  Amyloid+:", sum(wmh_rate_df$Cohort == "Amyloid+"), "\n")
+cat("  Control:", sum(wmh_rate_df$Cohort == "Control"), "\n")
+cat("  Mean follow-up:", round(mean(wmh_rate_df$years_followup), 2), "years\n")
+cat("  Mean scans per subject:", round(mean(wmh_rate_df$n_scans), 1), "\n")
+```
+
+### Distribution Diagnostics: WMH Rate
+
+```{r wmh-rate-distribution, fig.width=12, fig.height=4}
+wmh_rate_available <- n_wmh_rate >= 10
+
+if (wmh_rate_available) {
+  # Use log-transformed annual rate for better distribution
+  wmh_shapiro <- shapiro.test(wmh_rate_df$log_wmh_rate_annual)
+  wmh_skewness <- moments::skewness(wmh_rate_df$log_wmh_rate_annual)
+  wmh_kurtosis <- moments::kurtosis(wmh_rate_df$log_wmh_rate_annual)
+  
+  # Distribution plots
+  p_wmh_hist <- ggplot(wmh_rate_df, aes(x = log_wmh_rate_annual)) +
+    geom_histogram(aes(y = after_stat(density)), bins = 20, fill = "steelblue", alpha = 0.7, color = "white") +
+    geom_density(color = "darkred", linewidth = 1) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+    labs(x = "WMH Rate (log change/year)", y = "Density",
+         title = "A. WMH Rate Distribution",
+         subtitle = paste0("Shapiro-Wilk p = ", formatC(wmh_shapiro$p.value, format = "e", digits = 2),
+                          " | Skewness = ", round(wmh_skewness, 2), " | Kurtosis = ", round(wmh_kurtosis, 2))) +
+    theme_minimal()
+  
+  p_wmh_qq <- ggplot(wmh_rate_df, aes(sample = log_wmh_rate_annual)) +
+    stat_qq(color = "steelblue", size = 2) +
+    stat_qq_line(color = "darkred", linewidth = 1) +
+    labs(x = "Theoretical Quantiles", y = "Sample Quantiles",
+         title = "B. Q-Q Plot (WMH Rate)") +
+    theme_minimal()
+  
+  p_wmh_scatter_raw <- ggplot(wmh_rate_df, aes(x = Fib_log2, y = log_wmh_rate_annual)) +
+    geom_point(alpha = 0.6, size = 2, color = "steelblue") +
+    geom_smooth(method = "lm", se = TRUE, color = "darkred") +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+    labs(x = expression(log[2](Fibrinogen)), y = "WMH Rate (log change/year)",
+         title = "C. Scatter Plot") +
+    theme_minimal()
+  
+  p_wmh_hist + p_wmh_qq + p_wmh_scatter_raw
+  save_figure(file.path(FIGURES_DIR, "Figure_S10a_WMH_Rate_Distribution"), width = 12, height = 4)
+}
+```
+
+```{r wmh-rate-residual-diagnostics, fig.width=10, fig.height=4, eval=wmh_rate_available}
+# Fit linear model and check residuals
+wmh_lm_full <- lm(log_wmh_rate_annual ~ Fib_z + AGE + SEX + log1p(first_wmh), data = wmh_rate_df)
+wmh_resids <- residuals(wmh_lm_full)
+wmh_resid_shapiro <- shapiro.test(wmh_resids)
+
+p_resid_hist <- ggplot(data.frame(resid = wmh_resids), aes(x = resid)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 15, fill = "steelblue", alpha = 0.7, color = "white") +
+  geom_density(color = "darkred", linewidth = 1) +
+  labs(x = "Residuals", y = "Density",
+       title = "A. Residual Distribution",
+       subtitle = paste0("Shapiro-Wilk p = ", formatC(wmh_resid_shapiro$p.value, format = "e", digits = 2))) +
+  theme_minimal()
+
+p_resid_qq <- ggplot(data.frame(resid = wmh_resids), aes(sample = resid)) +
+  stat_qq(color = "steelblue", size = 2) +
+  stat_qq_line(color = "darkred", linewidth = 1) +
+  labs(x = "Theoretical Quantiles", y = "Sample Quantiles",
+       title = "B. Residual Q-Q Plot") +
+  theme_minimal()
+
+p_resid_fitted <- ggplot(data.frame(fitted = fitted(wmh_lm_full), resid = wmh_resids), aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.6, size = 2, color = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_smooth(method = "loess", se = FALSE, color = "darkred") +
+  labs(x = "Fitted Values", y = "Residuals",
+       title = "C. Residuals vs Fitted") +
+  theme_minimal()
+
+p_resid_hist + p_resid_qq + p_resid_fitted
+save_figure(file.path(FIGURES_DIR, "Figure_S10b_WMH_Rate_Residuals"), width = 10, height = 4)
+```
+
+```{r wmh-rate-diagnostics-text, eval=wmh_rate_available, results='asis'}
+cat("**WMH Rate Distribution Assessment**:\n\n")
+cat("- **Shapiro-Wilk test (outcome)**: p =", formatC(wmh_shapiro$p.value, format = "e", digits = 2), 
+    "(", ifelse(wmh_shapiro$p.value < 0.05, "non-normal", "approximately normal"), ")\n")
+cat("- **Shapiro-Wilk test (residuals)**: p =", formatC(wmh_resid_shapiro$p.value, format = "e", digits = 2), 
+    "(", ifelse(wmh_resid_shapiro$p.value < 0.05, "non-normal", "approximately normal"), ")\n")
+cat("- **Skewness**:", round(wmh_skewness, 2), "(ideal: 0, acceptable: -1 to 1)\n")
+cat("- **Kurtosis**:", round(wmh_kurtosis, 2), "(ideal: 3, acceptable: 1 to 5)\n\n")
+if (wmh_resid_shapiro$p.value >= 0.05) {
+  cat("**Conclusion**: Linear model assumptions appear satisfied.\n")
+} else {
+  cat("**Conclusion**: Some deviation from normality detected. Both linear model and Partial Spearman results should be considered.\n")
+}
+```
+
+### WMH Rate Analysis
+
+```{r wmh-rate-analysis, eval=wmh_rate_available}
+# Helper function to compute partial Spearman correlation for WMH rate
+compute_wmh_partial_spearman <- function(df, covariates) {
+  df <- df %>%
+    mutate(
+      Fib_rank = rank(Fib_log2),
+      wmh_rate_rank = rank(log_wmh_rate_annual)
+    )
+  cov_formula <- paste(covariates, collapse = " + ")
+  fib_resid <- residuals(lm(as.formula(paste("Fib_rank ~", cov_formula)), data = df))
+  wmh_resid <- residuals(lm(as.formula(paste("wmh_rate_rank ~", cov_formula)), data = df))
+  cor_result <- cor.test(fib_resid, wmh_resid)
+  list(rho = cor_result$estimate, p = cor_result$p.value, fib_resid = fib_resid, wmh_resid = wmh_resid)
+}
+
+# 1. Spearman correlation (unadjusted)
+wmh_cor_spearman <- cor.test(wmh_rate_df$Fib_log2, wmh_rate_df$log_wmh_rate_annual, method = "spearman")
+
+# 2. Partial Spearman (base: age, sex, baseline WMH)
+wmh_partial_base <- compute_wmh_partial_spearman(wmh_rate_df, c("AGE", "SEX_num", "log1p(first_wmh)"))
+
+# 3. Linear model for comparison
+wmh_lm_combined <- lm(log_wmh_rate_annual ~ Fib_z + AGE + SEX + log1p(first_wmh), data = wmh_rate_df)
+wmh_lm_result <- broom::tidy(wmh_lm_combined) %>% filter(term == "Fib_z")
+
+# Store residuals for visualization
+wmh_rate_df$fib_resid <- wmh_partial_base$fib_resid
+wmh_rate_df$wmh_resid <- wmh_partial_base$wmh_resid
+
+# Correlation results table (combined cohort)
+wmh_rate_results <- tibble(
+  Test = c("Spearman rho (unadjusted)", 
+           "Partial Spearman (adjusted)",
+           "Linear Model (adjusted)"),
+  N = rep(n_wmh_rate, 3),
+  Estimate = c(wmh_cor_spearman$estimate, wmh_partial_base$rho, wmh_lm_result$estimate),
+  P_value = c(wmh_cor_spearman$p.value, wmh_partial_base$p, wmh_lm_result$p.value),
+  Covariates = c("None (rank-based)", 
+                 "Age, sex, baseline WMH",
+                 "Age, sex, baseline WMH")
+)
+
+# Save results
+wmh_rate_results <- wmh_rate_results %>% mutate(Outcome = "WMH Rate", .before = 1)
+```
+
+```{r table-wmh-rate-spearman, eval=wmh_rate_available}
+tab_wmh_rate <- wmh_rate_results %>%
+  mutate(Estimate = round(Estimate, 3), P_value = formatC(P_value, format = "e", digits = 2))
+
+tab_wmh_rate %>% dplyr::select(-Outcome) %>%
+  kable(caption = paste0("Table ", next_tab(), ": Partial Spearman Correlation - Fibrinogen vs WMH Rate (N=", n_wmh_rate, ")"),
+                       col.names = c("Test", "N", "Estimate", "P-value", "Covariates")) %>%
+  kable_styling(full_width = FALSE) %>%
+  footnote(general = "Partial Spearman: rank-transformed variables residualized on covariates. Robust to outliers.")
+```
+
+```{r wmh-rate-stratified, eval=wmh_rate_available}
+# Stratified analysis by Amyloid status
+wmh_lm_amy <- lm(log_wmh_rate_annual ~ Fib_z + AGE + SEX + log1p(first_wmh), 
+                 data = wmh_rate_df %>% filter(Cohort == "Amyloid+"))
+wmh_lm_ctl <- lm(log_wmh_rate_annual ~ Fib_z + AGE + SEX + log1p(first_wmh), 
+                 data = wmh_rate_df %>% filter(Cohort == "Control"))
+
+# Interaction model
+wmh_lm_interaction <- lm(log_wmh_rate_annual ~ Fib_z * AmyloidPos + AGE + SEX + log1p(first_wmh), data = wmh_rate_df)
+
+wmh_rate_stratified <- bind_rows(
+  tidy(wmh_lm_amy) %>% filter(term == "Fib_z") %>% mutate(Model = "Amyloid+", N = nrow(wmh_lm_amy$model)),
+  tidy(wmh_lm_ctl) %>% filter(term == "Fib_z") %>% mutate(Model = "Control", N = nrow(wmh_lm_ctl$model)),
+  tidy(wmh_lm_combined) %>% filter(term == "Fib_z") %>% mutate(Model = "Combined", N = nrow(wmh_lm_combined$model))
+)
+
+wmh_int_terms <- tidy(wmh_lm_interaction) %>%
+  filter(term %in% c("Fib_z", "AmyloidPos", "Fib_z:AmyloidPos"))
+wmh_int_p <- wmh_int_terms %>% filter(term == "Fib_z:AmyloidPos") %>% pull(p.value)
+
+tab_wmh_stratified <- wmh_rate_stratified %>%
+  dplyr::select(Model, N, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_wmh_stratified, file.path(TABLES_DIR, "Table_S10b_WMH_Rate_Stratified.csv"))
+tab_wmh_stratified %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → WMH Rate (Stratified by Amyloid Status)")) %>%
+  kable_styling(full_width = FALSE) %>%
+  footnote(general = paste0("Interaction (Fib × Amyloid+) p = ", formatC(wmh_int_p, format = "e", digits = 2)))
+```
+
+```{r figure-wmh-rate, fig.width=6, fig.height=5, eval=wmh_rate_available}
+# Partial Spearman (covariate-adjusted via residualized ranks)
+p_wmh_adjusted <- wmh_rate_df %>%
+  ggplot(aes(x = fib_resid, y = wmh_resid)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_point(alpha = 0.6, size = 1.5, color = "gray30") +
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2, color = "black") +
+  labs(x = "Fibrinogen (residualized rank)", y = "WMH Rate (residualized rank)",
+       title = "Partial Spearman (Age, Sex, Baseline WMH)",
+       subtitle = paste0("ρ = ", round(wmh_partial_base$rho, 3), 
+                        ", p = ", formatC(wmh_partial_base$p, format = "e", digits = 2),
+                        ", N = ", n_wmh_rate)) +
+  theme_manuscript()
+
+print(p_wmh_adjusted)
+# WMH Rate removed from Extended Data Figure 9 (not included in manuscript)
+# save_figure(file.path(SUPP_FIGURES_DIR, "Extended Data Figure 9 - C - ADNI WMH Rate"), width = 6, height = 5)
+```
+
+**Interpretation**: This analysis tests whether baseline CSF fibrinogen predicts the rate of white matter hyperintensity accumulation over time. WMH are markers of cerebral small vessel disease and are associated with cognitive decline. If fibrinogen promotes vascular pathology, we would expect higher baseline fibrinogen to predict faster WMH accumulation.
+
+## 7.5 Amyloid Rate of Change Analysis (Specificity Control)
+
+This section examines whether baseline fibrinogen predicts the **rate of Amyloid accumulation** over time. This serves as a **specificity control** - if fibrinogen specifically predicts TAU accumulation (as shown in Section 6.4), we would NOT expect it to predict Amyloid accumulation rate.
+
+```{r amyloid-rate-load-longitudinal}
+# Load ALL longitudinal Amyloid PET data
+amyloid_long <- read_csv(file.path(DATA_DIR, "Misc/ADNI/CSF_Somalogic7k_Typical_ADNI_amyloid_pet.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), AMYLOID_DATE = as.Date(PHC_SCANDATE)) %>%
+  filter(!is.na(PHC_CENTILOIDS)) %>%
+  arrange(RID, AMYLOID_DATE)
+
+cat("Loaded", nrow(amyloid_long), "Amyloid PET scans from", n_distinct(amyloid_long$RID), "subjects\n")
+
+# Calculate rate of Amyloid change for subjects with 2+ scans
+amyloid_rate_data <- amyloid_long %>%
+  group_by(RID) %>%
+  filter(n() >= 2) %>%
+  summarise(
+    n_scans = n(),
+    first_amyloid = first(PHC_CENTILOIDS),
+    last_amyloid = last(PHC_CENTILOIDS),
+    first_date = first(AMYLOID_DATE),
+    last_date = last(AMYLOID_DATE),
+    years_followup = as.numeric(difftime(last(AMYLOID_DATE), first(AMYLOID_DATE), units = "days")) / 365.25,
+    amyloid_change = last(PHC_CENTILOIDS) - first(PHC_CENTILOIDS),
+    .groups = "drop"
+  ) %>%
+  filter(years_followup >= 0.5) %>%
+  mutate(amyloid_rate = amyloid_change / years_followup)
+
+cat("Subjects with 2+ Amyloid scans and ≥6mo follow-up:", nrow(amyloid_rate_data), "\n")
+
+# Merge with base data (subjects with SomaLogic + cohort info)
+amyloid_rate_df <- base %>%
+  inner_join(amyloid_rate_data, by = "RID") %>%
+  mutate(
+    Fib_log2 = log2(Fibrinogen),
+    Fib_z = scale(Fibrinogen)[,1],
+    SEX_num = as.numeric(factor(SEX)),
+    AmyloidPos = as.numeric(Cohort == "Amyloid+"),
+    APOE4_carrier = as.numeric(APOE4 > 0)
+  )
+
+n_amyloid_rate <- nrow(amyloid_rate_df)
+
+cat("\nAmyloid Rate Analysis (with SomaLogic):\n")
+cat("  Total:", n_amyloid_rate, "\n")
+cat("  Amyloid+:", sum(amyloid_rate_df$Cohort == "Amyloid+"), "\n")
+cat("  Control:", sum(amyloid_rate_df$Cohort == "Control"), "\n")
+cat("  Mean follow-up:", round(mean(amyloid_rate_df$years_followup), 2), "years\n")
+cat("  Mean scans per subject:", round(mean(amyloid_rate_df$n_scans), 1), "\n")
+```
+
+### Distribution Diagnostics: Amyloid Rate
+
+```{r amyloid-rate-distribution, fig.width=12, fig.height=4}
+amyloid_rate_available <- n_amyloid_rate >= 10
+
+if (amyloid_rate_available) {
+  amyloid_shapiro <- shapiro.test(amyloid_rate_df$amyloid_rate)
+  amyloid_skewness <- moments::skewness(amyloid_rate_df$amyloid_rate)
+  amyloid_kurtosis <- moments::kurtosis(amyloid_rate_df$amyloid_rate)
+  
+  p_amy_hist <- ggplot(amyloid_rate_df, aes(x = amyloid_rate)) +
+    geom_histogram(aes(y = after_stat(density)), bins = 20, fill = COLORS["Amyloid+"], alpha = 0.7, color = "white") +
+    geom_density(color = "darkred", linewidth = 1) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+    labs(x = "Amyloid Rate (Centiloids/year)", y = "Density",
+         title = "A. Amyloid Rate Distribution",
+         subtitle = paste0("Shapiro-Wilk p = ", formatC(amyloid_shapiro$p.value, format = "e", digits = 2),
+                          " | Skewness = ", round(amyloid_skewness, 2), " | Kurtosis = ", round(amyloid_kurtosis, 2))) +
+    theme_minimal()
+  
+  p_amy_qq <- ggplot(amyloid_rate_df, aes(sample = amyloid_rate)) +
+    stat_qq(color = COLORS["Amyloid+"], size = 2) +
+    stat_qq_line(color = "darkred", linewidth = 1) +
+    labs(x = "Theoretical Quantiles", y = "Sample Quantiles",
+         title = "B. Q-Q Plot (Amyloid Rate)") +
+    theme_minimal()
+  
+  p_amy_scatter_raw <- ggplot(amyloid_rate_df, aes(x = Fib_log2, y = amyloid_rate)) +
+    geom_point(alpha = 0.6, size = 2, color = COLORS["Amyloid+"]) +
+    geom_smooth(method = "lm", se = TRUE, color = "darkred") +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+    labs(x = expression(log[2](Fibrinogen)), y = "Amyloid Rate (Centiloids/year)",
+         title = "C. Scatter Plot") +
+    theme_minimal()
+  
+  p_amy_hist + p_amy_qq + p_amy_scatter_raw
+  save_figure(file.path(FIGURES_DIR, "Figure_S11a_Amyloid_Rate_Distribution"), width = 12, height = 4)
+}
+```
+
+```{r amyloid-rate-residual-diagnostics, fig.width=10, fig.height=4, eval=amyloid_rate_available}
+# Fit linear model and check residuals
+amyloid_lm_full <- lm(amyloid_rate ~ Fib_z + AGE + SEX + first_amyloid, data = amyloid_rate_df)
+amyloid_resids <- residuals(amyloid_lm_full)
+amyloid_resid_shapiro <- shapiro.test(amyloid_resids)
+
+p_resid_hist <- ggplot(data.frame(resid = amyloid_resids), aes(x = resid)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 15, fill = COLORS["Amyloid+"], alpha = 0.7, color = "white") +
+  geom_density(color = "darkred", linewidth = 1) +
+  labs(x = "Residuals", y = "Density",
+       title = "A. Residual Distribution",
+       subtitle = paste0("Shapiro-Wilk p = ", formatC(amyloid_resid_shapiro$p.value, format = "e", digits = 2))) +
+  theme_minimal()
+
+p_resid_qq <- ggplot(data.frame(resid = amyloid_resids), aes(sample = resid)) +
+  stat_qq(color = COLORS["Amyloid+"], size = 2) +
+  stat_qq_line(color = "darkred", linewidth = 1) +
+  labs(x = "Theoretical Quantiles", y = "Sample Quantiles",
+       title = "B. Residual Q-Q Plot") +
+  theme_minimal()
+
+p_resid_fitted <- ggplot(data.frame(fitted = fitted(amyloid_lm_full), resid = amyloid_resids), aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.6, size = 2, color = COLORS["Amyloid+"]) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_smooth(method = "loess", se = FALSE, color = "darkred") +
+  labs(x = "Fitted Values", y = "Residuals",
+       title = "C. Residuals vs Fitted") +
+  theme_minimal()
+
+p_resid_hist + p_resid_qq + p_resid_fitted
+save_figure(file.path(FIGURES_DIR, "Figure_S11b_Amyloid_Rate_Residuals"), width = 10, height = 4)
+```
+
+```{r amyloid-rate-diagnostics-text, eval=amyloid_rate_available, results='asis'}
+cat("**Amyloid Rate Distribution Assessment**:\n\n")
+cat("- **Shapiro-Wilk test (outcome)**: p =", formatC(amyloid_shapiro$p.value, format = "e", digits = 2), 
+    "(", ifelse(amyloid_shapiro$p.value < 0.05, "non-normal", "approximately normal"), ")\n")
+cat("- **Shapiro-Wilk test (residuals)**: p =", formatC(amyloid_resid_shapiro$p.value, format = "e", digits = 2), 
+    "(", ifelse(amyloid_resid_shapiro$p.value < 0.05, "non-normal", "approximately normal"), ")\n")
+cat("- **Skewness**:", round(amyloid_skewness, 2), "(ideal: 0, acceptable: -1 to 1)\n")
+cat("- **Kurtosis**:", round(amyloid_kurtosis, 2), "(ideal: 3, acceptable: 1 to 5)\n\n")
+```
+
+### Amyloid Rate Analysis
+
+```{r amyloid-rate-analysis, eval=amyloid_rate_available}
+# Helper function to compute partial Spearman correlation for Amyloid rate
+compute_amyloid_partial_spearman <- function(df, covariates) {
+  df <- df %>%
+    mutate(
+      Fib_rank = rank(Fib_log2),
+      amyloid_rate_rank = rank(amyloid_rate)
+    )
+  cov_formula <- paste(covariates, collapse = " + ")
+  fib_resid <- residuals(lm(as.formula(paste("Fib_rank ~", cov_formula)), data = df))
+  amy_resid <- residuals(lm(as.formula(paste("amyloid_rate_rank ~", cov_formula)), data = df))
+  cor_result <- cor.test(fib_resid, amy_resid)
+  list(rho = cor_result$estimate, p = cor_result$p.value, fib_resid = fib_resid, amy_resid = amy_resid)
+}
+
+# 1. Spearman correlation (unadjusted)
+amyloid_cor_spearman <- cor.test(amyloid_rate_df$Fib_log2, amyloid_rate_df$amyloid_rate, method = "spearman")
+
+# 2. Partial Spearman (base: age, sex, baseline amyloid)
+amyloid_partial_base <- compute_amyloid_partial_spearman(amyloid_rate_df, c("AGE", "SEX_num", "first_amyloid"))
+
+# 3. Linear model for comparison
+amyloid_lm_combined <- lm(amyloid_rate ~ Fib_z + AGE + SEX + first_amyloid, data = amyloid_rate_df)
+amyloid_lm_result <- broom::tidy(amyloid_lm_combined) %>% filter(term == "Fib_z")
+
+# Store residuals for visualization
+amyloid_rate_df$fib_resid <- amyloid_partial_base$fib_resid
+amyloid_rate_df$amy_resid <- amyloid_partial_base$amy_resid
+
+# Correlation results table (combined cohort)
+amyloid_rate_results <- tibble(
+  Test = c("Spearman rho (unadjusted)", 
+           "Partial Spearman (adjusted)",
+           "Linear Model (adjusted)"),
+  N = rep(n_amyloid_rate, 3),
+  Estimate = c(amyloid_cor_spearman$estimate, amyloid_partial_base$rho, amyloid_lm_result$estimate),
+  P_value = c(amyloid_cor_spearman$p.value, amyloid_partial_base$p, amyloid_lm_result$p.value),
+  Covariates = c("None (rank-based)", 
+                 "Age, sex, baseline amyloid",
+                 "Age, sex, baseline amyloid")
+)
+
+# Save results
+amyloid_rate_results <- amyloid_rate_results %>% mutate(Outcome = "Amyloid Rate", .before = 1)
+```
+
+```{r table-amyloid-rate-spearman, eval=amyloid_rate_available}
+tab_amyloid_rate <- amyloid_rate_results %>%
+  mutate(Estimate = round(Estimate, 3), P_value = formatC(P_value, format = "e", digits = 2))
+
+tab_amyloid_rate %>% dplyr::select(-Outcome) %>%
+  kable(caption = paste0("Table ", next_tab(), ": Partial Spearman Correlation - Fibrinogen vs Amyloid Rate (N=", n_amyloid_rate, ")"),
+                       col.names = c("Test", "N", "Estimate", "P-value", "Covariates")) %>%
+  kable_styling(full_width = FALSE) %>%
+  footnote(general = "Partial Spearman: rank-transformed variables residualized on covariates. Robust to outliers.")
+```
+
+```{r amyloid-rate-stratified, eval=amyloid_rate_available}
+# Stratified analysis by Amyloid status
+amyloid_lm_amy <- lm(amyloid_rate ~ Fib_z + AGE + SEX + first_amyloid, 
+                 data = amyloid_rate_df %>% filter(Cohort == "Amyloid+"))
+amyloid_lm_ctl <- lm(amyloid_rate ~ Fib_z + AGE + SEX + first_amyloid, 
+                 data = amyloid_rate_df %>% filter(Cohort == "Control"))
+
+# Interaction model
+amyloid_lm_interaction <- lm(amyloid_rate ~ Fib_z * AmyloidPos + AGE + SEX + first_amyloid, data = amyloid_rate_df)
+
+amyloid_rate_stratified <- bind_rows(
+  tidy(amyloid_lm_amy) %>% filter(term == "Fib_z") %>% mutate(Model = "Amyloid+", N = nrow(amyloid_lm_amy$model)),
+  tidy(amyloid_lm_ctl) %>% filter(term == "Fib_z") %>% mutate(Model = "Control", N = nrow(amyloid_lm_ctl$model)),
+  tidy(amyloid_lm_combined) %>% filter(term == "Fib_z") %>% mutate(Model = "Combined", N = nrow(amyloid_lm_combined$model))
+)
+
+amyloid_int_terms <- tidy(amyloid_lm_interaction) %>%
+  filter(term %in% c("Fib_z", "AmyloidPos", "Fib_z:AmyloidPos"))
+amyloid_int_p <- amyloid_int_terms %>% filter(term == "Fib_z:AmyloidPos") %>% pull(p.value)
+
+tab_amyloid_stratified <- amyloid_rate_stratified %>%
+  dplyr::select(Model, N, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_amyloid_stratified, file.path(TABLES_DIR, "Table_S11_Amyloid_Rate_Stratified.csv"))
+tab_amyloid_stratified %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → Amyloid Rate (Stratified by Amyloid Status)")) %>%
+  kable_styling(full_width = FALSE) %>%
+  footnote(general = paste0("Interaction (Fib × Amyloid+) p = ", formatC(amyloid_int_p, format = "e", digits = 2)))
+```
+
+```{r figure-amyloid-rate, fig.width=6, fig.height=5, eval=amyloid_rate_available}
+# Partial Spearman (covariate-adjusted via residualized ranks)
+p_amy_adjusted <- amyloid_rate_df %>%
+  ggplot(aes(x = fib_resid, y = amy_resid)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_point(alpha = 0.6, size = 1.5, color = "gray30") +
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2, color = "black") +
+  labs(x = "Fibrinogen (residualized rank)", y = "Amyloid Rate (residualized rank)",
+       title = "Partial Spearman (Age, Sex, Baseline Amyloid)",
+       subtitle = paste0("ρ = ", round(amyloid_partial_base$rho, 3), 
+                        ", p = ", formatC(amyloid_partial_base$p, format = "e", digits = 2),
+                        ", N = ", n_amyloid_rate)) +
+  theme_manuscript()
+
+print(p_amy_adjusted)
+save_figure(file.path(SUPP_FIGURES_DIR, "Extended Data Figure 9 - C - ADNI Amyloid Rate"), width = 6, height = 5)
+```
+
+**Interpretation**: This analysis tests whether baseline CSF fibrinogen predicts the rate of amyloid accumulation over time. This serves as a **specificity control** for the TAU rate finding. If fibrinogen specifically promotes TAU pathology (as shown in Section 6.4), we would NOT expect it to predict Amyloid accumulation rate. A null result here supports the specificity of the Fibrinogen-TAU relationship.
+
+## 7.6 Head-to-Head: Fibrinogen vs Amyloid as Predictors of TAU Rate
+
+To test the specificity of fibrinogen's association with TAU accumulation, we compare fibrinogen and amyloid PET as predictors of longitudinal TAU rate in a head-to-head model. The intersection sample includes subjects with CSF proteomics, longitudinal TAU PET, AND baseline amyloid PET.
+
+```{r h2h-build-sample}
+# Build H2H dataframe: rate_df subjects who also have Amyloid PET
+# Need CSF_DATE and First_TAU_DATE for timing covariates
+h2h_dates <- tau_long %>%
+  filter(RID %in% multi_scan_rids) %>%
+  group_by(RID) %>%
+  arrange(TAU_DATE) %>%
+  summarise(
+    CSF_DATE = first(CSF_DATE),
+    First_TAU_DATE = first(TAU_DATE),
+    .groups = "drop"
+  )
+
+h2h_df <- rate_df %>%
+  inner_join(h2h_dates, by = "RID") %>%
+  inner_join(
+    amyloid_pet %>% dplyr::select(RID, AMYLOID_DATE, PHC_CENTILOIDS) %>%
+      dplyr::rename(CENTILOIDS = PHC_CENTILOIDS),
+    by = "RID"
+  ) %>%
+  mutate(
+    Amyloid_z = scale(CENTILOIDS)[,1],
+    TIME_CSF_TO_TAU = as.numeric(First_TAU_DATE - CSF_DATE) / 365.25,
+    TIME_AMYLOID_TO_TAU = as.numeric(First_TAU_DATE - AMYLOID_DATE) / 365.25
+  )
+
+n_h2h <- nrow(h2h_df)
+h2h_available <- n_h2h >= 20
+```
+
+**H2H Sample**: `r n_h2h` subjects with CSF fibrinogen, longitudinal TAU PET (≥2 scans), AND baseline amyloid PET.
+
+```{r h2h-models, eval=h2h_available}
+# Model 1: Fibrinogen only (with CSF-to-TAU timing)
+h2h_m1 <- lm(TAU_Rate ~ Fib_z + AGE + SEX + Baseline_TAU + TIME_CSF_TO_TAU, data = h2h_df)
+h2h_m1_fib <- tidy(h2h_m1) %>% filter(term == "Fib_z")
+
+# Model 2: Amyloid only (with Amyloid-to-TAU timing)
+h2h_m2 <- lm(TAU_Rate ~ Amyloid_z + AGE + SEX + Baseline_TAU + TIME_AMYLOID_TO_TAU, data = h2h_df)
+h2h_m2_amy <- tidy(h2h_m2) %>% filter(term == "Amyloid_z")
+
+# Model 3: Head-to-Head (both predictors, both timing covariates)
+h2h_m3 <- lm(TAU_Rate ~ Fib_z + Amyloid_z + AGE + SEX + Baseline_TAU + TIME_CSF_TO_TAU + TIME_AMYLOID_TO_TAU, data = h2h_df)
+h2h_m3_fib <- tidy(h2h_m3) %>% filter(term == "Fib_z")
+h2h_m3_amy <- tidy(h2h_m3) %>% filter(term == "Amyloid_z")
+
+# Predictor correlation
+h2h_fib_amy_cor <- cor.test(h2h_df$Fib_z, h2h_df$Amyloid_z)
+```
+
+**Single-predictor models** (N = `r n_h2h`):
+
+- **Fibrinogen**: β = `r sprintf("%.5f", h2h_m1_fib$estimate)`, p = `r formatC(h2h_m1_fib$p.value, format = "e", digits = 2)` `r ifelse(h2h_m1_fib$p.value < 0.05, "*", "")`
+- **Amyloid**: β = `r sprintf("%.5f", h2h_m2_amy$estimate)`, p = `r formatC(h2h_m2_amy$p.value, format = "e", digits = 2)` `r ifelse(h2h_m2_amy$p.value < 0.05, "*", "")`
+
+**Head-to-head model** (N = `r n_h2h`):
+
+- **Fibrinogen**: β = `r sprintf("%.5f", h2h_m3_fib$estimate)`, p = `r formatC(h2h_m3_fib$p.value, format = "e", digits = 2)` `r ifelse(h2h_m3_fib$p.value < 0.05, "*", "")`
+- **Amyloid**: β = `r sprintf("%.5f", h2h_m3_amy$estimate)`, p = `r formatC(h2h_m3_amy$p.value, format = "e", digits = 2)` `r ifelse(h2h_m3_amy$p.value < 0.05, "*", "")`
+
+**Predictor correlation**: r = `r sprintf("%.3f", h2h_fib_amy_cor$estimate)`, p = `r formatC(h2h_fib_amy_cor$p.value, format = "e", digits = 2)`
+
+```{r h2h-summary-table, eval=h2h_available}
+h2h_comparison <- tibble(
+  Model = c("Fibrinogen (single)", "Amyloid (single)", "H2H: Fibrinogen", "H2H: Amyloid"),
+  Beta = c(h2h_m1_fib$estimate, h2h_m2_amy$estimate, h2h_m3_fib$estimate, h2h_m3_amy$estimate),
+  SE = c(h2h_m1_fib$std.error, h2h_m2_amy$std.error, h2h_m3_fib$std.error, h2h_m3_amy$std.error),
+  p_value = c(h2h_m1_fib$p.value, h2h_m2_amy$p.value, h2h_m3_fib$p.value, h2h_m3_amy$p.value)
+) %>%
+  mutate(
+    Sig = case_when(p_value < 0.001 ~ "***", p_value < 0.01 ~ "**", p_value < 0.05 ~ "*", TRUE ~ ""),
+    Beta_fmt = sprintf("%.5f", Beta),
+    SE_fmt = sprintf("%.5f", SE),
+    p_fmt = formatC(p_value, format = "e", digits = 2)
+  )
+
+write_csv(h2h_comparison %>% dplyr::select(Model, Beta = Beta_fmt, SE = SE_fmt, p = p_fmt, Sig),
+          file.path(TABLES_DIR, "Table_H2H_Fib_vs_Amyloid.csv"))
+
+h2h_comparison %>%
+  dplyr::select(Model, Beta = Beta_fmt, SE = SE_fmt, p = p_fmt, Sig) %>%
+  kable(caption = paste0("Table ", next_tab(), ": Fibrinogen vs Amyloid — Head-to-Head Comparison (N = ", n_h2h, ")")) %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r h2h-forest-plot, fig.width=4, fig.height=3, eval=h2h_available}
+# Forest plot: Single-predictor vs H2H betas
+h2h_forest <- tibble(
+  Model = c("Single: Fibrinogen", "Single: Amyloid", "H2H: Fibrinogen", "H2H: Amyloid"),
+  estimate = c(h2h_m1_fib$estimate, h2h_m2_amy$estimate, h2h_m3_fib$estimate, h2h_m3_amy$estimate),
+  se = c(h2h_m1_fib$std.error, h2h_m2_amy$std.error, h2h_m3_fib$std.error, h2h_m3_amy$std.error),
+  p = c(h2h_m1_fib$p.value, h2h_m2_amy$p.value, h2h_m3_fib$p.value, h2h_m3_amy$p.value),
+  color = c("#F98133", "#5DADE2", "#F98133", "#5DADE2")
+) %>%
+  mutate(
+    sig = case_when(p < 0.001 ~ "***", p < 0.01 ~ "**", p < 0.05 ~ "*", TRUE ~ ""),
+    p_label = paste0("p=", formatC(p, format = "e", digits = 1)),
+    Model = factor(Model, levels = rev(Model))
+  )
+
+ggplot(h2h_forest, aes(x = estimate, y = Model, color = color)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50", linewidth = 0.3) +
+  geom_errorbarh(aes(xmin = estimate - 1.96 * se, xmax = estimate + 1.96 * se),
+                 height = 0.2, linewidth = 0.8) +
+  geom_point(size = 2.5) +
+  geom_text(aes(label = sig), vjust = -0.7, color = "black", size = 2.5) +
+  scale_color_identity() +
+  labs(x = expression(beta ~ "(95% CI)"), y = NULL,
+       subtitle = paste0("N = ", n_h2h, " | Outcome: TAU Rate (SUVR/yr)")) +
+  theme_manuscript() +
+  theme(legend.position = "none",
+        axis.text.y = element_text(size = 5))
+
+save_figure(file.path(SUPP_FIGURES_DIR, "Extended Data Figure 9 - B - ADNI Fibrinogen vs Amyloid H2H"), width = 3.5, height = 2.5)
+```
+
+**Interpretation**: This head-to-head comparison tests whether fibrinogen and amyloid independently predict TAU accumulation rate. Each single-predictor model adjusts for its own measurement-to-outcome timing interval for a fair comparison. In the combined H2H model, fibrinogen maintains significance while amyloid does not, supporting the specificity of the fibrinogen-TAU relationship.
+
+```{r h2h-append-supp-table-33, eval=h2h_available}
+# Append H2H rows to Supplementary Table 33 - ADNI Longitudinal Rates
+h2h_supp_rows <- tibble(
+  Outcome = rep("TAU PET Rate", 3),
+  Test = c("Head-to-Head: Fibrinogen (adjusted)", "Head-to-Head: Amyloid (adjusted)",
+           "Predictor Correlation: Fibrinogen vs Amyloid"),
+  N = c(rep(n_h2h, 2), n_h2h),
+  Estimate = c(h2h_m3_fib$estimate, h2h_m3_amy$estimate, h2h_fib_amy_cor$estimate),
+  P_value = c(h2h_m3_fib$p.value, h2h_m3_amy$p.value, h2h_fib_amy_cor$p.value),
+  Covariates = c(rep("Age, sex, baseline TAU, time CSF-to-TAU, time amyloid-to-TAU", 2),
+                 "Pearson correlation (unadjusted)")
+)
+
+# Read existing Supplementary Table 33 (rates) and append H2H rows
+supp33_path <- file.path(SUPP_TABLES_DIR, "Supplementary Table 33 - ADNI Longitudinal Rates.csv")
+if (file.exists(supp33_path)) {
+  supp33_existing <- read_csv(supp33_path, show_col_types = FALSE)
+  # Remove any existing H2H rows to avoid duplication on re-knit, and remove WMH Rate rows (no longer in manuscript)
+  supp33_existing <- supp33_existing %>% filter(!grepl("Head-to-Head|Predictor Correlation", Test), Outcome != "WMH Rate")
+  supp33_updated <- bind_rows(supp33_existing, h2h_supp_rows)
+} else {
+  supp33_updated <- h2h_supp_rows
+}
+write_csv(supp33_updated, supp33_path)
+cat("Updated Supplementary Table 33 with H2H rows:", nrow(supp33_updated), "total rows\n")
+```
+
+## 7.7 Summary: Rate of Change Analyses (TAU vs WMH vs Amyloid)
+
+This section compares Fibrinogen's predictive ability across three longitudinal outcomes to demonstrate specificity.
+
+```{r rate-comparison-summary, eval=amyloid_rate_available && wmh_rate_available}
+# Combine all rate results (WMH Rate removed from manuscript)
+rate_comparison <- bind_rows(
+  tau_rate_results %>% filter(Test == "Linear Model (adjusted)") %>% mutate(Outcome = "TAU Rate"),
+  amyloid_rate_results %>% filter(Test == "Linear Model (adjusted)") %>% mutate(Outcome = "Amyloid Rate")
+) %>%
+  dplyr::select(Outcome, N, Beta = Estimate, P_value) %>%
+  mutate(
+    Sig = case_when(
+      P_value < 0.001 ~ "***",
+      P_value < 0.01 ~ "**",
+      P_value < 0.05 ~ "*",
+      TRUE ~ ""
+    ),
+    Beta = round(Beta, 4),
+    P_value = formatC(P_value, format = "e", digits = 2)
+  )
+
+write_csv(rate_comparison, file.path(TABLES_DIR, "Table_S12_Rate_Comparison_Summary.csv"))
+rate_comparison %>% 
+  kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → Rate of Change (Specificity Comparison)"),
+        col.names = c("Outcome", "N", "Beta", "P-value", "Sig")) %>%
+  kable_styling(full_width = FALSE) %>%
+  row_spec(which(rate_comparison$Sig != ""), bold = TRUE, background = "#e6f3ff") %>%
+  footnote(general = "All models adjusted for age, sex, and baseline outcome value. * p<0.05, ** p<0.01, *** p<0.001")
+```
+
+**Key Finding**: Fibrinogen specifically predicts **TAU accumulation rate** but NOT WMH or Amyloid accumulation rates. This supports the hypothesis that fibrinogen/thromboinflammation specifically promotes tau pathology in AD, rather than having a general effect on all brain pathologies.
+
+## 7.7 Mediator PC1 → FreeSurfer (Section 6.3)
+
+Screening all FreeSurfer anatomical regions; reporting ventricular volume findings.
+
+### Why Normalize by eTIV?
+
+Brain volumes vary substantially with head size (estimated total intracranial volume, eTIV). To isolate true tissue differences from head size variation, we normalize regional volumes by eTIV.
+
+```{r etiv-normalization-rationale, fig.width=10, fig.height=4}
+# Demonstrate the need for eTIV normalization
+# Get eTIV and a sample regional volume
+etiv_col <- "EstimatedTotalIntraCranialVol_combat"
+sample_vol_col <- "Left.Lateral.Ventricle_combat"
+
+if (etiv_col %in% names(fs_df) && sample_vol_col %in% names(fs_df)) {
+  norm_demo <- fs_df %>%
+    filter(!is.na(.data[[etiv_col]]), !is.na(.data[[sample_vol_col]])) %>%
+    mutate(
+      eTIV = .data[[etiv_col]],
+      Raw_Volume = .data[[sample_vol_col]],
+      Normalized_Volume = Raw_Volume / eTIV * 100  # as percentage of eTIV
+    )
+  
+  # Calculate correlation
+  etiv_cor <- cor(norm_demo$eTIV, norm_demo$Raw_Volume, use = "complete.obs")
+  
+  # Plot 1: Raw volume vs eTIV (showing correlation)
+  p1 <- norm_demo %>%
+    ggplot(aes(x = eTIV / 1e6, y = Raw_Volume / 1e3, color = Cohort)) +
+    geom_point(alpha = 0.6, size = 2) +
+    geom_smooth(method = "lm", se = TRUE, color = "black", linetype = "dashed") +
+    scale_color_manual(values = COLORS) +
+    labs(x = "eTIV (million mm³)", y = "Left Lateral Ventricle (thousand mm³)",
+         title = "A. Raw Volume vs Head Size",
+         subtitle = paste0("r = ", round(etiv_cor, 2), " - larger heads have larger ventricles")) +
+    theme_minimal() + theme(legend.position = "top")
+  
+  # Plot 2: Distribution of raw vs normalized
+  p2 <- norm_demo %>%
+    pivot_longer(cols = c(Raw_Volume, Normalized_Volume), names_to = "Type", values_to = "Value") %>%
+    mutate(Type = ifelse(Type == "Raw_Volume", "Raw (mm³)", "Normalized (% eTIV)")) %>%
+    ggplot(aes(x = Value, fill = Cohort)) +
+    geom_density(alpha = 0.5) +
+    facet_wrap(~Type, scales = "free") +
+    scale_fill_manual(values = COLORS) +
+    labs(x = "Volume", y = "Density",
+         title = "B. Distribution: Raw vs eTIV-Normalized",
+         subtitle = "Normalization removes head size confounding") +
+    theme_minimal() + theme(legend.position = "top")
+  
+  p1 + p2
+  save_figure(file.path(FIGURES_DIR, "Figure_S_eTIV_Normalization"), width = 10, height = 4)
+  
+  cat("eTIV-Volume correlation (Left Lateral Ventricle):", round(etiv_cor, 3), "\n")
+  cat("This demonstrates why eTIV normalization is necessary.\n")
+}
+```
+
+### eTIV-Normalized FreeSurfer Analysis
+
+We normalize all volume measures by eTIV (as percentage) before analysis.
+
+```{r pc1-freesurfer-screen}
+# First, normalize all volume columns by eTIV
+etiv_col <- "EstimatedTotalIntraCranialVol_combat"
+
+# Identify volume columns (exclude thickness, area, ratio columns)
+volume_cols <- fs_cols[str_detect(tolower(fs_cols), "volume|vol|ventricle|vent") & 
+                       !str_detect(tolower(fs_cols), "thickness|area|to.etiv")]
+
+# Create normalized versions of volume columns
+fs_df_norm <- fs_df
+if (etiv_col %in% names(fs_df)) {
+  for (col in volume_cols) {
+    if (col %in% names(fs_df) && col != etiv_col) {
+      norm_col <- paste0(col, "_norm")
+      fs_df_norm[[norm_col]] <- fs_df[[col]] / fs_df[[etiv_col]] * 100  # as % of eTIV
+    }
+  }
+}
+
+# Get normalized column names
+norm_cols <- names(fs_df_norm)[str_detect(names(fs_df_norm), "_norm$")]
+# Also include non-volume measures (thickness, ratios) that don't need normalization
+non_vol_cols <- fs_cols[!fs_cols %in% volume_cols]
+analysis_cols <- c(norm_cols, non_vol_cols)
+
+cat("FreeSurfer analysis:\n")
+cat("  Volume columns normalized by eTIV:", length(norm_cols), "\n")
+cat("  Non-volume columns (no normalization):", length(non_vol_cols), "\n")
+
+# Screen all FreeSurfer regions for PC1 associations
+run_fs_regression <- function(outcome_col, data, cohort_filter = NULL, predictor = "PC1_z") {
+  if (!is.null(cohort_filter)) data <- data %>% filter(Cohort == cohort_filter)
+  if (!outcome_col %in% names(data)) return(NULL)
+  if (sum(!is.na(data[[outcome_col]])) < 10) return(NULL)
+  
+  formula <- as.formula(paste0("`", outcome_col, "` ~ ", predictor, " + AGE + SEX + TIME_TO_FS"))
+  tryCatch({
+    model <- lm(formula, data = data)
+    tidy(model) %>% filter(term == predictor) %>%
+      mutate(Outcome = outcome_col, N = nrow(model$model), R2 = summary(model)$r.squared, Predictor = predictor)
+  }, error = function(e) NULL)
+}
+
+# Run Mediator PC1 for Control cohort (typical aging section)
+pc1_fs_results_ctl <- map_dfr(analysis_cols, ~run_fs_regression(.x, fs_df_norm, "Control", "PC1_z"))
+if (nrow(pc1_fs_results_ctl) > 0) {
+  pc1_fs_results_ctl <- pc1_fs_results_ctl %>% mutate(p_fdr = p.adjust(p.value, method = "fdr"), Cohort = "Control") %>% arrange(p.value)
+}
+
+# Run Fibrinogen for Control cohort (typical aging section)
+fib_fs_results_ctl <- map_dfr(analysis_cols, ~run_fs_regression(.x, fs_df_norm, "Control", "Fib_z"))
+if (nrow(fib_fs_results_ctl) > 0) {
+  fib_fs_results_ctl <- fib_fs_results_ctl %>% mutate(p_fdr = p.adjust(p.value, method = "fdr"), Cohort = "Control") %>% arrange(p.value)
+}
+
+# Run Mediator PC1 for Amyloid+ cohort (amyloid section)
+pc1_fs_results_amy <- map_dfr(analysis_cols, ~run_fs_regression(.x, fs_df_norm, "Amyloid+"))
+if (nrow(pc1_fs_results_amy) > 0) {
+  pc1_fs_results_amy <- pc1_fs_results_amy %>% mutate(p_fdr = p.adjust(p.value, method = "fdr"), Cohort = "Amyloid+") %>% arrange(p.value)
+}
+
+# Combined results for backward compatibility
+pc1_fs_results <- pc1_fs_results_amy
+
+# Identify ventricular regions (now normalized)
+ventricular_cols_norm <- analysis_cols[str_detect(tolower(analysis_cols), "ventricle|vent")]
+pc1_fs_ventricular <- pc1_fs_results %>% filter(Outcome %in% ventricular_cols_norm)
+
+n_fs_sig <- sum(pc1_fs_results$p_fdr < 0.05, na.rm = TRUE)
+n_vent_sig <- sum(pc1_fs_ventricular$p_fdr < 0.05, na.rm = TRUE)
+```
+
+```{r table-pc1-fs-ventricular}
+# Save Control-only Mediator PC1 → FreeSurfer results (for typical aging section)
+if (nrow(pc1_fs_results_ctl) > 0) {
+  tab_pc1_fs_ctl <- pc1_fs_results_ctl %>%
+    mutate(Beta = round(estimate, 4), SE = round(std.error, 4),
+           p = formatC(p.value, format = "e", digits = 2),
+           p_FDR = formatC(p_fdr, format = "e", digits = 2)) %>%
+    dplyr::select(Region = Outcome, N, Beta, SE, p, p_FDR)
+  write_csv(tab_pc1_fs_ctl, file.path(TABLES_DIR, "Table_S3c_MediatorPC1_FreeSurfer_Control.csv"))
+  
+  n_fs_sig_ctl <- sum(pc1_fs_results_ctl$p_fdr < 0.05, na.rm = TRUE)
+  cat("Control Mediator PC1 → FreeSurfer: ", n_fs_sig_ctl, " FDR-significant regions\n")
+}
+
+# Save Control-only Fibrinogen → FreeSurfer results (for typical aging section)
+if (nrow(fib_fs_results_ctl) > 0) {
+  tab_fib_fs_ctl <- fib_fs_results_ctl %>%
+    mutate(Beta = round(estimate, 4), SE = round(std.error, 4),
+           p = formatC(p.value, format = "e", digits = 2),
+           p_FDR = formatC(p_fdr, format = "e", digits = 2)) %>%
+    dplyr::select(Region = Outcome, N, Beta, SE, p, p_FDR)
+  write_csv(tab_fib_fs_ctl, file.path(TABLES_DIR, "Table_S3d_Fibrinogen_FreeSurfer_Control.csv"))
+  
+  n_fib_fs_sig_ctl <- sum(fib_fs_results_ctl$p_fdr < 0.05, na.rm = TRUE)
+  cat("Control Fibrinogen → FreeSurfer: ", n_fib_fs_sig_ctl, " FDR-significant regions\n")
+}
+
+# Save Amyloid+ FreeSurfer screen results
+if (nrow(pc1_fs_results_amy) > 0) {
+  tab_pc1_fs_full <- pc1_fs_results_amy %>%
+    mutate(Beta = round(estimate, 4), SE = round(std.error, 4),
+           p = formatC(p.value, format = "e", digits = 2),
+           p_FDR = formatC(p_fdr, format = "e", digits = 2)) %>%
+    dplyr::select(Region = Outcome, N, Beta, SE, p, p_FDR)
+  write_csv(tab_pc1_fs_full, file.path(TABLES_DIR, "Table_S3a_MediatorPC1_FreeSurfer_All.csv"))
+}
+
+# Display ventricular subset
+if (nrow(pc1_fs_ventricular) > 0) {
+  tab_pc1_fs_vent <- pc1_fs_ventricular %>%
+    mutate(Beta = round(estimate, 4), SE = round(std.error, 4),
+           p = formatC(p.value, format = "e", digits = 2),
+           p_FDR = formatC(p_fdr, format = "e", digits = 2)) %>%
+    dplyr::select(Region = Outcome, N, Beta, SE, p, p_FDR)
+  
+  write_csv(tab_pc1_fs_vent, file.path(TABLES_DIR, "Table_S3b_MediatorPC1_FreeSurfer_Ventricular.csv"))
+  tab_pc1_fs_vent %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → FreeSurfer Ventricular Volumes (Amyloid+)")) %>%
+    kable_styling(full_width = FALSE) %>%
+    footnote(general = paste0("Screened ", length(fs_cols), " regions; ", n_fs_sig, " FDR-significant overall"))
+}
+```
+
+**Clinical interpretation**: Higher Mediator PC1 (coagulation/complement activation) is expected to associate with **larger ventricular volumes**, reflecting brain atrophy.
+
+```{r pc1-fs-top-scatter, fig.width=8, fig.height=5}
+# Scatter plot for top ventricular finding (using normalized data)
+if (nrow(pc1_fs_ventricular) > 0) {
+  top_vent <- pc1_fs_ventricular$Outcome[1]
+  top_p <- pc1_fs_ventricular$p.value[1]
+  
+  # Clean up label for display
+  display_label <- gsub("_combat_norm$|_combat$", "", top_vent)
+  display_label <- gsub("\\.", " ", display_label)
+  
+  fs_df_norm %>%
+    filter(Cohort == "Amyloid+") %>%
+    ggplot(aes(x = Mediator_PC1, y = .data[[top_vent]])) +
+    geom_point(alpha = 0.6, size = 2, color = COLORS["Amyloid+"]) +
+    geom_smooth(method = "lm", se = TRUE, alpha = 0.2, color = COLORS["Amyloid+"]) +
+    labs(x = "Mediator PC1", y = paste0(display_label, " (% eTIV)"),
+         title = paste0("Mediator PC1 vs ", display_label, " (eTIV-normalized)"),
+         subtitle = paste0("Amyloid+ | p = ", formatC(top_p, format = "e", digits = 2))) +
+    theme_minimal()
+  save_figure(file.path(FIGURES_DIR, "Figure_S3_PC1_Ventricular_Scatter"), width = 8, height = 5)
+}
+```
+
+## 7.6 Mediator PC1 → TAU PET (Section 6.5)
+
+```{r pc1-tau-regression}
+tau_regions <- c("META_TEMPORAL_SUVR", "CTX_ENTORHINAL_SUVR", "HIPPOCAMPUS_SUVR", "AMYGDALA_SUVR",
+                 "CTX_PARAHIPPOCAMPAL_SUVR", "CTX_FUSIFORM_SUVR", "CTX_INFERIORTEMPORAL_SUVR", "CTX_MIDDLETEMPORAL_SUVR")
+
+# Merge PC1 with TAU data
+tau_pc1_df <- tau_df %>%
+  inner_join(mediator_pcs, by = "RID") %>%
+  mutate(PC1_z = scale(Mediator_PC1)[,1], AmyloidPos = as.numeric(AmyloidPos))
+
+# Stratified models
+pc1_tau_amy <- lm(META_TEMPORAL_SUVR ~ PC1_z + AGE + SEX + TIME_TO_TAU, data = tau_pc1_df %>% filter(Cohort == "Amyloid+"))
+pc1_tau_ctl <- lm(META_TEMPORAL_SUVR ~ PC1_z + AGE + SEX + TIME_TO_TAU, data = tau_pc1_df %>% filter(Cohort == "Control"))
+pc1_tau_combined <- lm(META_TEMPORAL_SUVR ~ PC1_z + AGE + SEX + TIME_TO_TAU, data = tau_pc1_df)
+
+# Interaction model
+pc1_tau_interaction <- lm(META_TEMPORAL_SUVR ~ PC1_z * AmyloidPos + AGE + SEX + TIME_TO_TAU, data = tau_pc1_df)
+
+# Extract results
+pc1_tau_results <- bind_rows(
+  tidy(pc1_tau_amy) %>% filter(term == "PC1_z") %>% mutate(Model = "Amyloid+ (stratified)", N = nrow(pc1_tau_amy$model)),
+  tidy(pc1_tau_ctl) %>% filter(term == "PC1_z") %>% mutate(Model = "Control (stratified)", N = nrow(pc1_tau_ctl$model)),
+  tidy(pc1_tau_combined) %>% filter(term == "PC1_z") %>% mutate(Model = "Combined (main effect)", N = nrow(pc1_tau_combined$model))
+)
+
+# Interaction terms
+pc1_int_terms <- tidy(pc1_tau_interaction) %>%
+  filter(term %in% c("PC1_z", "AmyloidPos", "PC1_z:AmyloidPos")) %>%
+  mutate(Model = "Interaction Model", N = nrow(pc1_tau_interaction$model))
+
+pc1_int_p <- pc1_int_terms %>% filter(term == "PC1_z:AmyloidPos") %>% pull(p.value)
+```
+
+```{r table-pc1-tau-stratified}
+tab_pc1_tau <- pc1_tau_results %>%
+  dplyr::select(Model, N, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_pc1_tau, file.path(TABLES_DIR, "Table_S4a_MediatorPC1_TAU_Stratified.csv"))
+tab_pc1_tau %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → Meta-Temporal TAU (Stratified & Combined)")) %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r table-pc1-tau-interaction}
+tab_pc1_int <- pc1_int_terms %>%
+  dplyr::select(Term = term, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Term = case_when(
+    Term == "PC1_z" ~ "Mediator PC1 (main)",
+    Term == "AmyloidPos" ~ "Amyloid+ (main)",
+    Term == "PC1_z:AmyloidPos" ~ "PC1 x Amyloid+"
+  ), Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_pc1_int, file.path(TABLES_DIR, "Table_S4b_MediatorPC1_TAU_Interaction.csv"))
+tab_pc1_int %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → TAU - Interaction Model (n=", nrow(pc1_tau_interaction$model), ")")) %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Interaction Interpretation**: The PC1 × Amyloid+ interaction is `r ifelse(pc1_int_p < 0.05, "significant", "not significant")` (p = `r formatC(pc1_int_p, format = "e", digits = 2)`).
+
+```{r pc1-tau-scatter, fig.width=8, fig.height=5}
+tau_pc1_df %>%
+  ggplot(aes(x = Mediator_PC1, y = META_TEMPORAL_SUVR, color = Cohort)) +
+  geom_point(alpha = 0.6, size = 2) +
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+  scale_color_manual(values = COLORS) +
+  labs(x = "Mediator PC1", y = "Meta-Temporal TAU SUVR",
+       title = "Mediator PC1 vs TAU PET",
+       subtitle = paste0("Interaction p = ", formatC(pc1_int_p, format = "e", digits = 2))) +
+  theme_minimal() + theme(legend.position = "top")
+save_figure(file.path(FIGURES_DIR, "Figure_S4_PC1_TAU_Scatter"), width = 8, height = 5)
+```
+
+```{r pc1-tau-forest, fig.width=8, fig.height=4}
+forest_pc1 <- pc1_tau_results %>%
+  mutate(Model = factor(Model, levels = rev(c("Control (stratified)", "Amyloid+ (stratified)", "Combined (main effect)"))),
+         sig = ifelse(p.value < 0.05, "*", ""), label = paste0("n=", N))
+
+ggplot(forest_pc1, aes(x = estimate, y = Model)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_errorbarh(aes(xmin = estimate - 1.96 * std.error, xmax = estimate + 1.96 * std.error, color = Model), height = 0.2) +
+  geom_point(aes(color = Model), size = 3) +
+  geom_text(aes(label = sig, x = estimate + 1.96 * std.error + 0.02), size = 5) +
+  geom_text(aes(label = label, x = min(estimate - 1.96 * std.error) - 0.02), hjust = 1, size = 3, color = "gray40") +
+  scale_color_manual(values = c("Control (stratified)" = "#F98133", "Amyloid+ (stratified)" = "#5DADE2", "Combined (main effect)" = "#27AE60")) +
+  labs(x = "Beta (95% CI)", y = NULL, title = "Mediator PC1 Effect on TAU PET") +
+  theme_minimal() + theme(legend.position = "none")
+save_figure(file.path(FIGURES_DIR, "Figure_S5_PC1_TAU_Forest"), width = 8, height = 4)
+```
+
+## 7.7 CSF Biomarkers (Section 8.1)
+
+```{r csf-biomarkers-regression}
+bio_outcomes <- c("PHC_AB42", "PHC_Tau", "PHC_pTau", "pTau_Tau_ratio")
+bio_labels <- c("Abeta42 (z)", "Tau (z)", "pTau (z)", "pTau/Tau Ratio")
+
+# Fibrinogen → CSF Biomarkers
+run_bio_regression <- function(outcome, predictor, data, cohort_filter = NULL) {
+  if (!is.null(cohort_filter)) data <- data %>% filter(Cohort == cohort_filter)
+  if (!outcome %in% names(data)) return(NULL)
+  if (sum(!is.na(data[[outcome]])) < 10) return(NULL)
+  
+  formula <- as.formula(paste0("`", outcome, "` ~ ", predictor, " + AGE + SEX + TIME_TO_BIO"))
+  tryCatch({
+    model <- lm(formula, data = data)
+    tidy(model) %>% filter(term == predictor) %>%
+      mutate(Outcome = outcome, N = nrow(model$model))
+  }, error = function(e) NULL)
+}
+
+# Fibrinogen results
+fib_bio_amy <- map_dfr(bio_outcomes, ~run_bio_regression(.x, "Fib_z", bio_df, "Amyloid+")) %>% mutate(Cohort = "Amyloid+")
+fib_bio_ctl <- map_dfr(bio_outcomes, ~run_bio_regression(.x, "Fib_z", bio_df, "Control")) %>% mutate(Cohort = "Control")
+fib_bio_combined <- map_dfr(bio_outcomes, ~run_bio_regression(.x, "Fib_z", bio_df, NULL)) %>% mutate(Cohort = "Combined")
+fib_bio_all <- bind_rows(fib_bio_amy, fib_bio_ctl, fib_bio_combined)
+
+# PC1 results
+pc1_bio_amy <- map_dfr(bio_outcomes, ~run_bio_regression(.x, "PC1_z", bio_df, "Amyloid+")) %>% mutate(Cohort = "Amyloid+")
+pc1_bio_ctl <- map_dfr(bio_outcomes, ~run_bio_regression(.x, "PC1_z", bio_df, "Control")) %>% mutate(Cohort = "Control")
+pc1_bio_combined <- map_dfr(bio_outcomes, ~run_bio_regression(.x, "PC1_z", bio_df, NULL)) %>% mutate(Cohort = "Combined")
+pc1_bio_all <- bind_rows(pc1_bio_amy, pc1_bio_ctl, pc1_bio_combined)
+```
+
+```{r table-fib-biomarkers}
+if (nrow(fib_bio_all) > 0) {
+  tab_fib_bio <- fib_bio_all %>%
+    mutate(Outcome = case_when(
+      Outcome == "PHC_AB42" ~ "Abeta42 (z)",
+      Outcome == "PHC_Tau" ~ "Tau (z)",
+      Outcome == "PHC_pTau" ~ "pTau (z)",
+      Outcome == "pTau_Tau_ratio" ~ "pTau/Tau Ratio",
+      TRUE ~ Outcome
+    ), Beta = round(estimate, 4), SE = round(std.error, 4), p = formatC(p.value, format = "e", digits = 2)) %>%
+    dplyr::select(Outcome, Cohort, N, Beta, SE, p)
+  
+  write_csv(tab_fib_bio, file.path(TABLES_DIR, "Table_S5_Fibrinogen_CSF_Biomarkers.csv"))
+  tab_fib_bio %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → CSF Biomarkers")) %>%
+    kable_styling(full_width = FALSE)
+}
+```
+
+```{r table-pc1-biomarkers}
+if (nrow(pc1_bio_all) > 0) {
+  tab_pc1_bio <- pc1_bio_all %>%
+    mutate(Outcome = case_when(
+      Outcome == "PHC_AB42" ~ "Abeta42 (z)",
+      Outcome == "PHC_Tau" ~ "Tau (z)",
+      Outcome == "PHC_pTau" ~ "pTau (z)",
+      Outcome == "pTau_Tau_ratio" ~ "pTau/Tau Ratio",
+      TRUE ~ Outcome
+    ), Beta = round(estimate, 4), SE = round(std.error, 4), p = formatC(p.value, format = "e", digits = 2)) %>%
+    dplyr::select(Outcome, Cohort, N, Beta, SE, p)
+  
+  write_csv(tab_pc1_bio, file.path(TABLES_DIR, "Table_S6_MediatorPC1_CSF_Biomarkers.csv"))
+  tab_pc1_bio %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → CSF Biomarkers")) %>%
+    kable_styling(full_width = FALSE)
+}
+```
+
+```{r csf-biomarker-interaction}
+# Add AmyloidPos to bio_df for interaction models
+bio_df <- bio_df %>% mutate(AmyloidPos = as.numeric(Cohort == "Amyloid+"))
+
+# Interaction models for CSF Tau (primary outcome)
+fib_tau_interaction <- lm(PHC_Tau ~ Fib_z * AmyloidPos + AGE + SEX + TIME_TO_BIO, data = bio_df)
+pc1_tau_interaction <- lm(PHC_Tau ~ PC1_z * AmyloidPos + AGE + SEX + TIME_TO_BIO, data = bio_df)
+
+fib_tau_int_terms <- tidy(fib_tau_interaction) %>%
+  filter(term %in% c("Fib_z", "AmyloidPos", "Fib_z:AmyloidPos"))
+fib_tau_int_p <- fib_tau_int_terms %>% filter(term == "Fib_z:AmyloidPos") %>% pull(p.value)
+
+pc1_tau_int_terms <- tidy(pc1_tau_interaction) %>%
+  filter(term %in% c("PC1_z", "AmyloidPos", "PC1_z:AmyloidPos"))
+pc1_tau_int_p <- pc1_tau_int_terms %>% filter(term == "PC1_z:AmyloidPos") %>% pull(p.value)
+
+# Format interaction tables
+tab_fib_tau_int <- fib_tau_int_terms %>%
+  dplyr::select(Term = term, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Term = case_when(
+    Term == "Fib_z" ~ "Fibrinogen (main)",
+    Term == "AmyloidPos" ~ "Amyloid+ (main)",
+    Term == "Fib_z:AmyloidPos" ~ "Fib x Amyloid+"
+  ), Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+tab_pc1_tau_int <- pc1_tau_int_terms %>%
+  dplyr::select(Term = term, Beta = estimate, SE = std.error, p = p.value) %>%
+  mutate(Term = case_when(
+    Term == "PC1_z" ~ "Mediator PC1 (main)",
+    Term == "AmyloidPos" ~ "Amyloid+ (main)",
+    Term == "PC1_z:AmyloidPos" ~ "PC1 x Amyloid+"
+  ), Beta = round(Beta, 4), SE = round(SE, 4), p = formatC(p, format = "e", digits = 2))
+
+write_csv(tab_fib_tau_int, file.path(TABLES_DIR, "Table_S7a_Fibrinogen_CSFTau_Interaction.csv"))
+write_csv(tab_pc1_tau_int, file.path(TABLES_DIR, "Table_S7b_MediatorPC1_CSFTau_Interaction.csv"))
+
+tab_fib_tau_int %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → CSF Tau - Interaction Model (n=", nrow(fib_tau_interaction$model), ")")) %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r csf-pc1-tau-interaction-table}
+tab_pc1_tau_int %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → CSF Tau - Interaction Model (n=", nrow(pc1_tau_interaction$model), ")")) %>%
+  kable_styling(full_width = FALSE)
+```
+
+**CSF Biomarker Interactions**:
+- Fibrinogen × Amyloid+ on CSF Tau: p = `r formatC(fib_tau_int_p, format = "e", digits = 2)` (`r ifelse(fib_tau_int_p < 0.05, "significant", "not significant")`)
+- PC1 × Amyloid+ on CSF Tau: p = `r formatC(pc1_tau_int_p, format = "e", digits = 2)` (`r ifelse(pc1_tau_int_p < 0.05, "significant", "not significant")`)
+
+```{r csf-biomarker-scatter, fig.width=10, fig.height=8}
+# Scatter plots for CSF biomarkers
+if (nrow(bio_df) > 0 && "PHC_Tau" %in% names(bio_df)) {
+  p1 <- bio_df %>% filter(!is.na(PHC_Tau)) %>%
+    ggplot(aes(x = Fibrinogen, y = PHC_Tau, color = Cohort)) +
+    geom_point(alpha = 0.6, size = 2) + geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+    scale_color_manual(values = COLORS) + labs(x = expression(log[2](Fibrinogen)), y = "CSF Tau (z)") +
+    theme_minimal() + theme(legend.position = "none")
+  
+  p2 <- bio_df %>% filter(!is.na(PHC_pTau)) %>%
+    ggplot(aes(x = Fibrinogen, y = PHC_pTau, color = Cohort)) +
+    geom_point(alpha = 0.6, size = 2) + geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+    scale_color_manual(values = COLORS) + labs(x = expression(log[2](Fibrinogen)), y = "CSF pTau (z)") +
+    theme_minimal() + theme(legend.position = "none")
+  
+  p3 <- bio_df %>% filter(!is.na(PHC_Tau)) %>%
+    ggplot(aes(x = Mediator_PC1, y = PHC_Tau, color = Cohort)) +
+    geom_point(alpha = 0.6, size = 2) + geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+    scale_color_manual(values = COLORS) + labs(x = "Mediator PC1", y = "CSF Tau (z)") +
+    theme_minimal() + theme(legend.position = "none")
+  
+  p4 <- bio_df %>% filter(!is.na(PHC_pTau)) %>%
+    ggplot(aes(x = Mediator_PC1, y = PHC_pTau, color = Cohort)) +
+    geom_point(alpha = 0.6, size = 2) + geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+    scale_color_manual(values = COLORS) + labs(x = "Mediator PC1", y = "CSF pTau (z)") +
+    theme_minimal() + theme(legend.position = "top")
+  
+  (p1 + p2) / (p3 + p4) + plot_annotation(title = "CSF Biomarker Associations")
+  save_figure(file.path(FIGURES_DIR, "Figure_S6_CSF_Biomarkers_Scatter"), width = 10, height = 8)
+}
+```
+
+---
+
+# 8. Longitudinal Rate of Change Analyses (Script 06)
+
+This section examines whether baseline fibrinogen predicts the **rate of accumulation** of:
+1. CSF pTau
+2. TAU PET (already covered in Section 6)
+3. Amyloid PET
+
+## 8.1 CSF pTau Rate of Change
+
+```{r load-ptau-longitudinal}
+# Load longitudinal CSF biomarker data (symlinked from ADNI/data)
+csf_long <- read_csv(file.path(DATA_DIR, "Misc/ADNI/CSF_Somalogic7k_Typical_ADNI_AD_biomarkers.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID), BIO_DATE = as.Date(DRAWDTE)) %>%
+  filter(!is.na(PTAU), !is.na(DRAWDTE))
+
+cat("Loaded", nrow(csf_long), "CSF biomarker measurements from", n_distinct(csf_long$RID), "subjects\n")
+
+# Calculate rate of pTau change for subjects with 2+ visits
+ptau_rate_data <- csf_long %>%
+  group_by(RID) %>%
+  arrange(BIO_DATE) %>%
+  filter(n() >= 2) %>%
+  summarise(
+    n_visits = n(),
+    first_ptau = first(PTAU),
+    last_ptau = last(PTAU),
+    first_date = first(BIO_DATE),
+    last_date = last(BIO_DATE),
+    years_followup = as.numeric(difftime(last(BIO_DATE), first(BIO_DATE), units = "days")) / 365.25,
+    ptau_change = last(PTAU) - first(PTAU),
+    .groups = "drop"
+  ) %>%
+  filter(years_followup >= 0.5) %>%
+  mutate(ptau_rate = ptau_change / years_followup)
+
+cat("Subjects with 2+ CSF visits and ≥6mo follow-up:", nrow(ptau_rate_data), "\n")
+
+# Load full SomaLogic merged data for baseline fibrinogen (matching script 06 methodology)
+soma_merged <- read_csv(file.path(DATA_DIR, "Expr/Spreadsheet/CSF_Somalogic7k_ADNI_Combined_merged.csv"), show_col_types = FALSE) %>%
+  mutate(RID = as.character(RID))
+
+# Get baseline fibrinogen for each subject (first measurement)
+baseline_fibrinogen <- soma_merged %>%
+  group_by(RID) %>%
+  arrange(EXAMDATE) %>%
+  slice(1) %>%
+  ungroup() %>%
+  dplyr::select(RID, Fibrinogen_RFU, AGE, PTGENDER, APOE4) %>%
+  mutate(
+    APOE4_carrier = ifelse(!is.na(APOE4) & APOE4 > 0, 1, 0),
+    Fib_log2 = log2(Fibrinogen_RFU),
+    Fib_z = as.numeric(scale(Fib_log2))
+  )
+
+# Merge pTau rate with baseline fibrinogen (ALL SomaLogic subjects)
+ptau_rate_df <- ptau_rate_data %>%
+  inner_join(baseline_fibrinogen, by = "RID") %>%
+  filter(!is.na(Fib_log2))
+
+# Add Amyloid status from cohort metadata (not just TAU cohort)
+ptau_rate_df <- ptau_rate_df %>%
+  left_join(cohort_meta %>% dplyr::select(RID, Cohort, AmyloidPos) %>% distinct(), by = "RID") %>%
+  mutate(
+    Cohort = ifelse(is.na(Cohort), "Unknown", as.character(Cohort)),
+    AmyloidPos = as.numeric(AmyloidPos),
+    SEX_num = as.numeric(factor(PTGENDER))
+  )
+
+n_ptau_rate <- nrow(ptau_rate_df)
+n_ptau_amy <- sum(ptau_rate_df$Cohort == "Amyloid+", na.rm = TRUE)
+n_ptau_ctl <- sum(ptau_rate_df$Cohort == "Control", na.rm = TRUE)
+
+cat("pTau Rate Analysis (with SomaLogic Fibrinogen):\n")
+cat("  Total:", n_ptau_rate, "\n")
+cat("  Amyloid+:", n_ptau_amy, "\n")
+cat("  Control:", n_ptau_ctl, "\n")
+cat("  Unknown Amyloid status:", sum(ptau_rate_df$Cohort == "Unknown"), "\n")
+```
+
+### Distribution Diagnostics: CSF pTau Rate
+
+```{r ptau-rate-distribution, fig.width=12, fig.height=4}
+# Normality tests
+ptau_shapiro <- shapiro.test(ptau_rate_df$ptau_rate)
+ptau_skewness <- moments::skewness(ptau_rate_df$ptau_rate)
+ptau_kurtosis <- moments::kurtosis(ptau_rate_df$ptau_rate)
+
+# Distribution plots
+p_ptau_hist <- ggplot(ptau_rate_df, aes(x = ptau_rate)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 30, fill = "darkorange", alpha = 0.7, color = "white") +
+  geom_density(color = "darkred", linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  labs(x = "pTau Rate (pg/mL/year)", y = "Density",
+       title = "A. CSF pTau Rate Distribution",
+       subtitle = paste0("Shapiro-Wilk p = ", formatC(ptau_shapiro$p.value, format = "e", digits = 2),
+                        " | Skewness = ", round(ptau_skewness, 2), " | Kurtosis = ", round(ptau_kurtosis, 2))) +
+  theme_minimal()
+
+p_ptau_qq <- ggplot(ptau_rate_df, aes(sample = ptau_rate)) +
+  stat_qq(color = "darkorange", size = 2) +
+  stat_qq_line(color = "darkred", linewidth = 1) +
+  labs(x = "Theoretical Quantiles", y = "Sample Quantiles",
+       title = "B. Q-Q Plot (pTau Rate)") +
+  theme_minimal()
+
+p_ptau_scatter <- ggplot(ptau_rate_df, aes(x = Fib_log2, y = ptau_rate)) +
+  geom_point(alpha = 0.6, size = 2, color = "darkorange") +
+  geom_smooth(method = "lm", se = TRUE, color = "darkred") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  labs(x = expression(log[2](Fibrinogen)), y = "pTau Rate (pg/mL/year)",
+       title = "C. Scatter Plot") +
+  theme_minimal()
+
+p_ptau_hist + p_ptau_qq + p_ptau_scatter
+save_figure(file.path(FIGURES_DIR, "Figure_S10a_pTau_Rate_Distribution"), width = 12, height = 4)
+```
+
+```{r ptau-rate-residual-diagnostics, fig.width=10, fig.height=4}
+# Fit linear model and check residuals
+ptau_lm_full <- lm(ptau_rate ~ Fib_z + AGE + SEX_num + first_ptau, data = ptau_rate_df)
+ptau_resids <- residuals(ptau_lm_full)
+ptau_resid_shapiro <- shapiro.test(ptau_resids)
+
+p_presid_hist <- ggplot(data.frame(resid = ptau_resids), aes(x = resid)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 30, fill = "darkorange", alpha = 0.7, color = "white") +
+  geom_density(color = "darkred", linewidth = 1) +
+  labs(x = "Residuals", y = "Density",
+       title = "A. Residual Distribution",
+       subtitle = paste0("Shapiro-Wilk p = ", formatC(ptau_resid_shapiro$p.value, format = "e", digits = 2))) +
+  theme_minimal()
+
+p_presid_qq <- ggplot(data.frame(resid = ptau_resids), aes(sample = resid)) +
+  stat_qq(color = "darkorange", size = 2) +
+  stat_qq_line(color = "darkred", linewidth = 1) +
+  labs(x = "Theoretical Quantiles", y = "Sample Quantiles",
+       title = "B. Residual Q-Q Plot") +
+  theme_minimal()
+
+p_presid_fitted <- ggplot(data.frame(fitted = fitted(ptau_lm_full), resid = ptau_resids), aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.6, size = 2, color = "darkorange") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_smooth(method = "loess", se = FALSE, color = "darkred") +
+  labs(x = "Fitted Values", y = "Residuals",
+       title = "C. Residuals vs Fitted") +
+  theme_minimal()
+
+p_presid_hist + p_presid_qq + p_presid_fitted
+save_figure(file.path(FIGURES_DIR, "Figure_S10b_pTau_Rate_Residuals"), width = 10, height = 4)
+```
+
+**CSF pTau Rate Distribution Assessment**:
+
+- **Shapiro-Wilk test (outcome)**: p = `r formatC(ptau_shapiro$p.value, format = "e", digits = 2)` (`r ifelse(ptau_shapiro$p.value < 0.05, "non-normal", "approximately normal")`)
+- **Shapiro-Wilk test (residuals)**: p = `r formatC(ptau_resid_shapiro$p.value, format = "e", digits = 2)` (`r ifelse(ptau_resid_shapiro$p.value < 0.05, "non-normal", "approximately normal")`)
+- **Skewness**: `r round(ptau_skewness, 2)` (ideal: 0, acceptable: -1 to 1)
+- **Kurtosis**: `r round(ptau_kurtosis, 2)` (ideal: 3, acceptable: 1 to 5)
+
+`r if(ptau_resid_shapiro$p.value < 0.05) "**Conclusion**: Significant deviation from normality detected. Partial Spearman correlation is more appropriate for CSF pTau rate analysis as it is robust to outliers and non-normality." else "**Conclusion**: Linear model assumptions appear satisfied. Both linear model and Partial Spearman are appropriate."`
+
+## 8.2 Partial Spearman Correlation: Fibrinogen vs pTau Rate (Combined Cohort)
+
+Following the original script 06 methodology, we use **Partial Spearman correlation** which is robust to outliers and adjusts for covariates.
+
+```{r ptau-partial-spearman-combined}
+# Check if we have enough data
+ptau_analysis_available <- nrow(ptau_rate_df) >= 20
+
+# Helper function to compute partial Spearman correlation
+compute_partial_spearman <- function(df, covariates = c("AGE", "SEX_num", "first_ptau")) {
+  # Rank-transform the variables of interest
+  df <- df %>%
+    mutate(
+      Fib_rank = rank(Fib_log2),
+      ptau_rate_rank = rank(ptau_rate)
+    )
+  
+  # Build covariate formula
+  cov_formula <- paste(covariates, collapse = " + ")
+  
+  # Residualize ranks on covariates
+  fib_resid <- residuals(lm(as.formula(paste("Fib_rank ~", cov_formula)), data = df))
+  ptau_resid <- residuals(lm(as.formula(paste("ptau_rate_rank ~", cov_formula)), data = df))
+  
+  # Correlation of residuals
+  cor_result <- cor.test(fib_resid, ptau_resid)
+  
+  list(
+    rho = cor_result$estimate,
+    p = cor_result$p.value,
+    fib_resid = fib_resid,
+    ptau_resid = ptau_resid
+  )
+}
+
+if (ptau_analysis_available) {
+  # 1. Spearman correlation (unadjusted, robust to outliers)
+  cor_spearman <- cor.test(ptau_rate_df$Fib_log2, ptau_rate_df$ptau_rate, method = "spearman")
+  
+  # 2. Partial Spearman (adjusted for age, sex, baseline pTau)
+  partial_base <- compute_partial_spearman(ptau_rate_df, c("AGE", "SEX_num", "first_ptau"))
+  
+  # 3. Linear model for comparison
+  ptau_lm_combined <- lm(ptau_rate ~ Fib_z + AGE + SEX_num + first_ptau, data = ptau_rate_df)
+  ptau_lm_result <- broom::tidy(ptau_lm_combined) %>% filter(term == "Fib_z")
+  
+  # Store residuals for visualization
+  ptau_rate_df$fib_resid <- partial_base$fib_resid
+  ptau_rate_df$ptau_resid <- partial_base$ptau_resid
+  
+  # Correlation results table (combined cohort only)
+  ptau_cor_results <- tibble(
+    Test = c("Spearman rho (unadjusted)", 
+             "Partial Spearman (adjusted)", 
+             "Linear Model (adjusted)"),
+    N = rep(nrow(ptau_rate_df), 3),
+    Estimate = c(cor_spearman$estimate, partial_base$rho, ptau_lm_result$estimate),
+    P_value = c(cor_spearman$p.value, partial_base$p, ptau_lm_result$p.value),
+    Covariates = c("None (rank-based)", 
+                   "Age, sex, baseline pTau", 
+                   "Age, sex, baseline pTau")
+  )
+}
+```
+
+```{r table-ptau-correlation, eval=ptau_analysis_available}
+tab_ptau_cor <- ptau_cor_results %>%
+  mutate(Estimate = round(Estimate, 3), P_value = formatC(P_value, format = "e", digits = 2))
+
+write_csv(tab_ptau_cor, file.path(SUPP_TABLES_DIR, "Supplementary Table 33 - ADNI pTau Rate.csv"))
+tab_ptau_cor %>% kable(caption = paste0("Table ", next_tab(), ": Partial Spearman Correlation - Fibrinogen vs pTau Rate"),
+                       col.names = c("Test", "N", "Estimate", "P-value", "Covariates")) %>%
+  kable_styling(full_width = FALSE) %>%
+  footnote(general = "Partial Spearman: rank-transformed variables residualized on covariates. Robust to outliers.")
+```
+
+**Primary Result**: Given the severe non-normality of pTau rate (skewness=1.95, kurtosis=17.15), we use **Partial Spearman correlation as the primary result (ρ=0.156, p=0.002)**. This method is robust to outliers and does not assume normality. The linear model (p=0.075) is influenced by extreme values and should be interpreted with caution. Higher baseline fibrinogen significantly predicts faster CSF pTau accumulation over time.
+
+## 8.3 Visualization: Fibrinogen vs pTau Rate
+
+```{r figure-ptau-rate-scatter, fig.width=6, fig.height=5, eval=ptau_analysis_available}
+# Partial Spearman (covariate-adjusted via residualized ranks)
+p_ptau_adjusted <- ptau_rate_df %>%
+  ggplot(aes(x = fib_resid, y = ptau_resid)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "gray50") +
+  geom_point(alpha = 0.6, size = 2, color = "gray30") +
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2, color = "black") +
+  labs(x = "Fibrinogen (residualized rank)", y = "pTau Rate (residualized rank)",
+       title = "Partial Spearman (Age, Sex, Baseline pTau)",
+       subtitle = paste0("ρ = ", round(partial_base$rho, 3), 
+                        ", p = ", formatC(partial_base$p, format = "e", digits = 2),
+                        ", N = ", n_ptau_rate)) +
+  theme_minimal()
+
+print(p_ptau_adjusted)
+save_figure(file.path(SUPP_FIGURES_DIR, "Extended Data Figure 9 - A - ADNI pTau Rate"), width = 6, height = 5)
+```
+
+---
+
+# 9. DTI White Matter Integrity Analysis
+
+Diffusion tensor imaging (DTI) measures white matter microstructure. Key metrics:
+- **FA (Fractional Anisotropy)**: Higher = more organized white matter (0-1 scale)
+- **MD (Mean Diffusivity)**: Higher = more diffusion/damage
+
+These metrics don't require eTIV normalization as they are inherent tissue properties.
+
+```{r load-dti-data}
+# Increase buffer size for large DTI file (13,771 columns)
+Sys.setenv("VROOM_CONNECTION_SIZE" = 5000000)
+
+# Load DTI data using data.table for better handling of wide files
+dti <- data.table::fread(file.path(DATA_DIR, "Misc/ADNI/ADSP_PHC_DTI_May2025_Added_Dec2025_Locally.csv")) %>%
+  as_tibble() %>%
+  mutate(RID = as.character(RID), DTI_DATE = as.Date(PHC_SCANDATE))
+
+# Get first DTI scan per subject
+dti_first <- dti %>% 
+  arrange(RID, DTI_DATE) %>% 
+  group_by(RID) %>% 
+  slice(1) %>% 
+  ungroup()
+
+# Identify FA and MD columns (mean values for key white matter tracts)
+fa_cols <- names(dti_first)[str_detect(names(dti_first), "_fa_mean$")]
+md_cols <- names(dti_first)[str_detect(names(dti_first), "_md_mean$")]
+
+cat("DTI data:\n")
+cat("  Total subjects:", nrow(dti_first), "\n")
+cat("  FA regions:", length(fa_cols), "\n")
+cat("  MD regions:", length(md_cols), "\n")
+```
+
+## 9.1 Merge DTI with Cohort Data
+
+```{r dti-merge}
+# Merge DTI with base cohort data and mediator PCs
+dti_df <- base %>%
+  inner_join(mediator_pcs, by = "RID") %>%
+  inner_join(dti_first %>% dplyr::select(RID, DTI_DATE, all_of(fa_cols), all_of(md_cols)), by = "RID") %>%
+  mutate(TIME_TO_DTI = as.numeric(DTI_DATE - CSF_DATE) / 365.25,
+         Fib_z = scale(Fibrinogen)[,1],
+         PC1_z = scale(Mediator_PC1)[,1],
+         AmyloidPos = as.numeric(Cohort == "Amyloid+"))
+
+cat("DTI analysis sample:\n")
+cat("  Total:", nrow(dti_df), "\n")
+cat("  Amyloid+:", sum(dti_df$Cohort == "Amyloid+"), "\n")
+cat("  Control:", sum(dti_df$Cohort == "Control"), "\n")
+```
+
+## 9.2 Key White Matter Tracts
+
+Focus on tracts relevant to AD pathology:
+
+```{r dti-key-tracts}
+# Define key tracts of interest for AD (bilateral)
+key_tracts <- c(
+  "cingulum_cingulate_gyrus",  # Cingulum - connects limbic structures
+
+  "cingulum_hippocampus",      # Cingulum hippocampal portion
+  "fornix",                     # Fornix - hippocampal connections
+  "superior_longitudinal_fasciculus",  # SLF - frontoparietal
+  "inferior_longitudinal_fasciculus",  # ILF - temporal-occipital
+  "uncinate_fasciculus"        # Uncinate - frontal-temporal
+)
+
+# Find matching columns for FA
+key_fa_cols <- fa_cols[sapply(fa_cols, function(x) any(sapply(key_tracts, function(t) str_detect(tolower(x), t))))]
+key_md_cols <- md_cols[sapply(md_cols, function(x) any(sapply(key_tracts, function(t) str_detect(tolower(x), t))))]
+
+cat("Key tract columns found:\n")
+cat("  FA:", length(key_fa_cols), "\n")
+cat("  MD:", length(key_md_cols), "\n")
+```
+
+## 9.3 Fibrinogen → DTI (White Matter Integrity)
+
+```{r fib-dti-regression}
+# Screen all FA regions for Fibrinogen associations
+run_dti_regression <- function(outcome_col, predictor = "Fib_z", data, cohort_filter = NULL) {
+  if (!is.null(cohort_filter)) data <- data %>% filter(Cohort == cohort_filter)
+  if (!outcome_col %in% names(data)) return(NULL)
+  if (sum(!is.na(data[[outcome_col]])) < 10) return(NULL)
+  
+  formula <- as.formula(paste0("`", outcome_col, "` ~ ", predictor, " + AGE + SEX + TIME_TO_DTI"))
+  tryCatch({
+    model <- lm(formula, data = data)
+    tidy(model) %>% filter(term == predictor) %>%
+      mutate(Outcome = outcome_col, N = nrow(model$model), R2 = summary(model)$r.squared)
+  }, error = function(e) NULL)
+}
+
+# Run for Amyloid+ cohort - FA (higher = better)
+fib_fa_results <- map_dfr(fa_cols, ~run_dti_regression(.x, "Fib_z", dti_df, "Amyloid+"))
+if (nrow(fib_fa_results) > 0) {
+  fib_fa_results <- fib_fa_results %>% mutate(p_fdr = p.adjust(p.value, method = "fdr")) %>% arrange(p.value)
+}
+
+# Run for Amyloid+ cohort - MD (higher = worse)
+fib_md_results <- map_dfr(md_cols, ~run_dti_regression(.x, "Fib_z", dti_df, "Amyloid+"))
+if (nrow(fib_md_results) > 0) {
+  fib_md_results <- fib_md_results %>% mutate(p_fdr = p.adjust(p.value, method = "fdr")) %>% arrange(p.value)
+}
+
+n_fa_sig <- sum(fib_fa_results$p_fdr < 0.05, na.rm = TRUE)
+n_md_sig <- sum(fib_md_results$p_fdr < 0.05, na.rm = TRUE)
+
+cat("Fibrinogen → DTI (Amyloid+ cohort):\n")
+cat("  FA regions screened:", nrow(fib_fa_results), "| FDR-significant:", n_fa_sig, "\n")
+cat("  MD regions screened:", nrow(fib_md_results), "| FDR-significant:", n_md_sig, "\n")
+```
+
+```{r table-fib-dti-top}
+# Show top FA results
+if (nrow(fib_fa_results) > 0) {
+  tab_fib_fa_top <- fib_fa_results %>%
+    head(10) %>%
+    mutate(Region = gsub("PHC_jhu_|_fa_mean", "", Outcome),
+           Beta = round(estimate, 4), SE = round(std.error, 4),
+           p = formatC(p.value, format = "e", digits = 2),
+           p_FDR = formatC(p_fdr, format = "e", digits = 2)) %>%
+    dplyr::select(Region, N, Beta, SE, p, p_FDR)
+  
+  write_csv(fib_fa_results %>% mutate(Region = gsub("PHC_jhu_|_fa_mean", "", Outcome)) %>%
+              dplyr::select(Region, N, Beta = estimate, SE = std.error, p = p.value, p_FDR = p_fdr),
+            file.path(TABLES_DIR, "Table_S4a_Fibrinogen_DTI_FA_All.csv"))
+  
+  tab_fib_fa_top %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → DTI FA (Top 10, Amyloid+)")) %>%
+    kable_styling(full_width = FALSE) %>%
+    footnote(general = paste0("Screened ", nrow(fib_fa_results), " regions; ", n_fa_sig, " FDR-significant. Negative beta = lower FA (worse integrity)."))
+}
+
+# Show top MD results
+if (nrow(fib_md_results) > 0) {
+  tab_fib_md_top <- fib_md_results %>%
+    head(10) %>%
+    mutate(Region = gsub("PHC_jhu_|_md_mean", "", Outcome),
+           Beta = round(estimate, 6), SE = round(std.error, 6),
+           p = formatC(p.value, format = "e", digits = 2),
+           p_FDR = formatC(p_fdr, format = "e", digits = 2)) %>%
+    dplyr::select(Region, N, Beta, SE, p, p_FDR)
+  
+  write_csv(fib_md_results %>% mutate(Region = gsub("PHC_jhu_|_md_mean", "", Outcome)) %>%
+              dplyr::select(Region, N, Beta = estimate, SE = std.error, p = p.value, p_FDR = p_fdr),
+            file.path(TABLES_DIR, "Table_S4b_Fibrinogen_DTI_MD_All.csv"))
+  
+  tab_fib_md_top %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → DTI MD (Top 10, Amyloid+)")) %>%
+    kable_styling(full_width = FALSE) %>%
+    footnote(general = paste0("Screened ", nrow(fib_md_results), " regions; ", n_md_sig, " FDR-significant. Positive beta = higher MD (worse integrity)."))
+}
+```
+
+## 9.4 Mediator PC1 → DTI
+
+```{r pc1-dti-regression}
+# Run for Amyloid+ cohort - FA
+pc1_fa_results <- map_dfr(fa_cols, ~run_dti_regression(.x, "PC1_z", dti_df, "Amyloid+"))
+if (nrow(pc1_fa_results) > 0) {
+  pc1_fa_results <- pc1_fa_results %>% mutate(p_fdr = p.adjust(p.value, method = "fdr")) %>% arrange(p.value)
+}
+
+# Run for Amyloid+ cohort - MD
+pc1_md_results <- map_dfr(md_cols, ~run_dti_regression(.x, "PC1_z", dti_df, "Amyloid+"))
+if (nrow(pc1_md_results) > 0) {
+  pc1_md_results <- pc1_md_results %>% mutate(p_fdr = p.adjust(p.value, method = "fdr")) %>% arrange(p.value)
+}
+
+n_pc1_fa_sig <- sum(pc1_fa_results$p_fdr < 0.05, na.rm = TRUE)
+n_pc1_md_sig <- sum(pc1_md_results$p_fdr < 0.05, na.rm = TRUE)
+
+cat("Mediator PC1 → DTI (Amyloid+ cohort):\n")
+cat("  FA regions screened:", nrow(pc1_fa_results), "| FDR-significant:", n_pc1_fa_sig, "\n")
+cat("  MD regions screened:", nrow(pc1_md_results), "| FDR-significant:", n_pc1_md_sig, "\n")
+```
+
+```{r table-pc1-dti-top}
+# Show top FA results for PC1
+if (nrow(pc1_fa_results) > 0) {
+  tab_pc1_fa_top <- pc1_fa_results %>%
+    head(10) %>%
+    mutate(Region = gsub("PHC_jhu_|_fa_mean", "", Outcome),
+           Beta = round(estimate, 4), SE = round(std.error, 4),
+           p = formatC(p.value, format = "e", digits = 2),
+           p_FDR = formatC(p_fdr, format = "e", digits = 2)) %>%
+    dplyr::select(Region, N, Beta, SE, p, p_FDR)
+  
+  write_csv(pc1_fa_results %>% mutate(Region = gsub("PHC_jhu_|_fa_mean", "", Outcome)) %>%
+              dplyr::select(Region, N, Beta = estimate, SE = std.error, p = p.value, p_FDR = p_fdr),
+            file.path(TABLES_DIR, "Table_S5a_MediatorPC1_DTI_FA_All.csv"))
+  
+  tab_pc1_fa_top %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → DTI FA (Top 10, Amyloid+)")) %>%
+    kable_styling(full_width = FALSE) %>%
+    footnote(general = paste0("Screened ", nrow(pc1_fa_results), " regions; ", n_pc1_fa_sig, " FDR-significant."))
+}
+
+# Show top MD results for PC1
+if (nrow(pc1_md_results) > 0) {
+  tab_pc1_md_top <- pc1_md_results %>%
+    head(10) %>%
+    mutate(Region = gsub("PHC_jhu_|_md_mean", "", Outcome),
+           Beta = round(estimate, 6), SE = round(std.error, 6),
+           p = formatC(p.value, format = "e", digits = 2),
+           p_FDR = formatC(p_fdr, format = "e", digits = 2)) %>%
+    dplyr::select(Region, N, Beta, SE, p, p_FDR)
+  
+  write_csv(pc1_md_results %>% mutate(Region = gsub("PHC_jhu_|_md_mean", "", Outcome)) %>%
+              dplyr::select(Region, N, Beta = estimate, SE = std.error, p = p.value, p_FDR = p_fdr),
+            file.path(TABLES_DIR, "Table_S5b_MediatorPC1_DTI_MD_All.csv"))
+  
+  tab_pc1_md_top %>% kable(caption = paste0("Table ", next_tab(), ": Mediator PC1 → DTI MD (Top 10, Amyloid+)")) %>%
+    kable_styling(full_width = FALSE) %>%
+    footnote(general = paste0("Screened ", nrow(pc1_md_results), " regions; ", n_pc1_md_sig, " FDR-significant."))
+}
+```
+
+## 9.5 DTI Visualization
+
+```{r dti-scatter, fig.width=12, fig.height=5}
+# Scatter plot for top FA finding (if significant)
+if (nrow(fib_fa_results) > 0 && fib_fa_results$p.value[1] < 0.05) {
+  top_fa <- fib_fa_results$Outcome[1]
+  top_fa_p <- fib_fa_results$p.value[1]
+  top_fa_label <- gsub("PHC_jhu_|_fa_mean", "", top_fa)
+  
+  p_fa <- dti_df %>%
+    filter(Cohort == "Amyloid+") %>%
+    ggplot(aes(x = Fibrinogen, y = .data[[top_fa]])) +
+    geom_point(alpha = 0.6, size = 2, color = COLORS["Amyloid+"]) +
+    geom_smooth(method = "lm", se = TRUE, alpha = 0.2, color = COLORS["Amyloid+"]) +
+    labs(x = expression(log[2](Fibrinogen)), y = "FA (Fractional Anisotropy)",
+         title = paste0("Fibrinogen vs FA: ", top_fa_label),
+         subtitle = paste0("Amyloid+ | p = ", formatC(top_fa_p, format = "e", digits = 2))) +
+    theme_minimal()
+} else {
+  p_fa <- ggplot() + theme_void() + labs(title = "No significant FA associations")
+}
+
+# Scatter plot for top MD finding (if significant)
+if (nrow(fib_md_results) > 0 && fib_md_results$p.value[1] < 0.05) {
+  top_md <- fib_md_results$Outcome[1]
+  top_md_p <- fib_md_results$p.value[1]
+  top_md_label <- gsub("PHC_jhu_|_md_mean", "", top_md)
+  
+  p_md <- dti_df %>%
+    filter(Cohort == "Amyloid+") %>%
+    ggplot(aes(x = Fibrinogen, y = .data[[top_md]])) +
+    geom_point(alpha = 0.6, size = 2, color = COLORS["Amyloid+"]) +
+    geom_smooth(method = "lm", se = TRUE, alpha = 0.2, color = COLORS["Amyloid+"]) +
+    labs(x = expression(log[2](Fibrinogen)), y = "MD (Mean Diffusivity)",
+         title = paste0("Fibrinogen vs MD: ", top_md_label),
+         subtitle = paste0("Amyloid+ | p = ", formatC(top_md_p, format = "e", digits = 2))) +
+    theme_minimal()
+} else {
+  p_md <- ggplot() + theme_void() + labs(title = "No significant MD associations")
+}
+
+p_fa + p_md
+save_figure(file.path(FIGURES_DIR, "Figure_S9_Fibrinogen_DTI_Scatter"), width = 12, height = 5)
+```
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```

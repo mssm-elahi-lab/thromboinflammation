@@ -1,0 +1,1889 @@
+---
+title: "GNPC Validation Analysis - Total Protein Sensitivity"
+subtitle: "Thromboinflammation Mediator Validation with Total Protein Adjustment and Clogg Tests"
+author: "Thromboinflammation Manuscript"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    code_folding: hide
+params:
+  control_type: "strict"
+---
+
+<!--
+================================================================================
+GNPC VALIDATION ANALYSIS - KEY DEFINITIONS
+================================================================================
+
+DATA SOURCE:
+- GNPC (Global Neurodegeneration Proteomics Consortium) SomaScan proteomics data
+- Data is symlinked from GNPC_Data_Processing repository to thromboinflammation/Data/GNPC/
+
+COHORT DEFINITIONS (from 04_create_cohorts.Rmd in GNPC_Data_Processing):
+- Strict Controls: recruited_control=2, no disease flags (ad, pd, ftd, als, mci_sci ≠ 1), 
+  cognitively normal (CDR ≤ 0 OR MMSE ≥ 24 OR MOCA ≥ 24)
+- Loose Controls: no disease flags, cognitively normal (any recruited_control value)
+- AD: ad == 1 (clinical diagnosis, NOT biomarker-confirmed; biomarker data only in plasma)
+- MCI: mci_sci == 1
+- PD: pd == 1
+- FTD: ftd == 1
+
+COGNITIVE NORMAL DEFINITION (priority order):
+- CDR ≤ 0 (if available)
+- MMSE ≥ 24 (if CDR not available)
+- MOCA ≥ 24 (if neither CDR nor MMSE available)
+
+KEY MARKERS:
+- Fibrinogen: seq_4907_56 (SomaScan aptamer ID)
+- Neurodegeneration markers: NRGN (seq_18303_39), STMN1 (seq_17367_5), 
+  SHANK3 (seq_13242_134), GAP43 (seq_15325_14)
+
+PRECOMPUTED METRICS (in cohort metadata):
+- expr_pc1, expr_pc2: First two PCs of expression matrix (for batch adjustment)
+- total_protein: Median expression per sample (for total protein adjustment)
+- Diagnosis_Strict, Diagnosis_Loose: Pre-assigned diagnosis labels
+
+MASS SPEC SECTION:
+- Uses Diagnosis_Loose for all samples to ensure Controls are included
+- 97% of mass spec samples overlap with Plasma SomaScan cohort
+================================================================================
+-->
+
+```{r setup, include=FALSE}
+CONTROL_TYPE <- params$control_type
+if (!CONTROL_TYPE %in% c("strict", "loose")) CONTROL_TYPE <- "strict"
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, dpi = 600)
+library(tidyverse); library(data.table); library(broom); library(knitr); library(kableExtra); library(patchwork); library(lme4); library(MASS)
+select <- dplyr::select; filter <- dplyr::filter; rename <- dplyr::rename
+```
+
+```{r directories}
+# Base directory for thromboinflammation project
+# Try to detect from RStudio, fall back to hardcoded path for command-line rendering
+# Script is in Analysis/gnpc/, so go up 2 levels to project root
+THROMBO_DIR <- tryCatch({
+  normalizePath(file.path(dirname(rstudioapi::getSourceEditorContext()$path), "../.."), mustWork = FALSE)
+}, error = function(e) {
+  Sys.getenv("THROMBO_ROOT", here::here())
+})
+if (!dir.exists(THROMBO_DIR)) THROMBO_DIR <- Sys.getenv("THROMBO_ROOT", here::here())
+
+# GNPC data is symlinked to thromboinflammation/Data/GNPC/
+GNPC_DATA_DIR <- file.path(THROMBO_DIR, "Data/GNPC")
+if (CONTROL_TYPE == "loose") { 
+  DATA_DIR <- file.path(GNPC_DATA_DIR, "cohorts_loose")
+  OUTPUT_PREFIX <- "loose"
+} else { 
+  DATA_DIR <- file.path(GNPC_DATA_DIR, "cohorts_strict")
+  OUTPUT_PREFIX <- "strict" 
+}
+RAW_DATA_DIR <- file.path(GNPC_DATA_DIR, "raw")
+
+# Output directories - separate directories for Total Protein sensitivity analysis
+# Raw results go to Results/GNPC/{Figures,Tables}_TotalProtein/{strict,loose}/
+FIGURES_DIR <- file.path(THROMBO_DIR, "Results/GNPC/Figures_TotalProtein", OUTPUT_PREFIX)
+TABLES_DIR <- file.path(THROMBO_DIR, "Results/GNPC/Tables_TotalProtein", OUTPUT_PREFIX)
+dir.create(FIGURES_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(TABLES_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Manuscript-ready output directories
+MANUSCRIPT_FIGURES_MAIN <- file.path(THROMBO_DIR, "Results/Figures/Main")
+MANUSCRIPT_FIGURES_EXT <- file.path(THROMBO_DIR, "Results/Figures/Supplementary")  # Extended Data goes to Supplementary
+MANUSCRIPT_TABLES_SUPP <- file.path(THROMBO_DIR, "Results/Tables/Supplementary")
+dir.create(MANUSCRIPT_FIGURES_MAIN, recursive = TRUE, showWarnings = FALSE)
+dir.create(MANUSCRIPT_FIGURES_EXT, recursive = TRUE, showWarnings = FALSE)
+dir.create(MANUSCRIPT_TABLES_SUPP, recursive = TRUE, showWarnings = FALSE)
+
+# Counters for figures and tables
+fig_counter <- 0; tab_counter <- 0
+next_fig <- function() { fig_counter <<- fig_counter + 1; fig_counter }
+next_tab <- function() { tab_counter <<- tab_counter + 1; tab_counter }
+FILE_PREFIX <- paste0("GNPC_TotalProtein_", OUTPUT_PREFIX)
+
+# Manuscript numbering for GNPC analyses
+# Supplementary Tables: 13 (Plasma specificity), 14 (Total protein - in TotalProtein script),
+#                       15 (CSF/Plasma ratio), 16 (Mass spec), 17-19 (APOE)
+# Extended Data Figure 6l: Mass spec replication
+SUPP_TABLE_PLASMA_SPEC <- 13
+SUPP_TABLE_RATIO <- 15
+SUPP_TABLE_MASSSPEC <- 16
+SUPP_TABLE_APOE_ASSOC <- 17
+SUPP_TABLE_APOE_ATTENUATION <- 18
+SUPP_TABLE_APOE_INTERACTION <- 19
+EXT_DATA_FIG_MASSSPEC <- "6"
+EXT_DATA_FIG_MASSSPEC_PANEL <- "L"
+```
+
+```{r theme-colors}
+theme_set(theme_minimal(base_size = 12) + theme(panel.grid.minor = element_blank(), legend.position = "top"))
+
+# Color palette matching Python scripts (helper_mediation_validation.py)
+# Correct meanings:
+# - Purple (#9f89c1): Discovery cohort
+# - Orange (#F98133): Validation cohort  
+# - Blue (#1f77b4): Amyloid-related
+# - Green (#00c697): Mediators
+# - Blue to Yellow: Negative to positive expression/heatmaps
+COLOR_PALETTE <- list(
+  Discovery = "#9f89c1",      # Purple - Discovery cohort
+  Validation = "#F98133",     # Orange - Validation cohort
+  Amyloid = "#1f77b4",        # Blue - Amyloid-related
+  Mediator = "#00c697",       # Green - Mediators
+  Upregulation = "#F4D03F",   # Yellow - Positive/upregulation
+  Downregulation = "#5DADE2", # Light blue - Negative/downregulation
+  Neutral = "#7f7f7f"         # Grey
+)
+
+# Diagnosis colors - aligned with Python notebooks (helper_regression.py)
+# Control (GNPC strict CSF) = Orange (Validation cohort color)
+# AD = Blue (Amyloid-positive)
+# MCI = Brown
+# PD = Green (Parkinson's)
+# FTD = Red-brown
+COLORS_DIAGNOSIS <- c(
+  "Control" = "#F98133",   # Orange - Validation cohort
+  "AD" = "#5DADE2",        # Light Blue - Amyloid-positive
+  "MCI" = "#8B4513",       # Brown
+  "PD" = "#27AE60",        # Green - Parkinson's
+  "FTD" = "#A0522D",       # Sienna (red-brown)
+  "Other" = "#999999"      # Gray
+)
+
+# GNPC is validation cohort - use orange for main regression effects
+REGRESSION_COLOR <- COLOR_PALETTE$Validation  # Orange for validation cohort
+
+get_row_color <- function(fib_sig, sex_sig = FALSE) {
+  if (fib_sig && sex_sig) return("background-color: #E6E6FA")
+  if (fib_sig) return("background-color: #90EE90")
+  if (sex_sig) return("background-color: #FFFACD"); "" }
+```
+
+```{r marker-definitions}
+FIBRINOGEN <- "seq_4907_56"
+NEURO_MARKERS <- c("seq_18303_39" = "NRGN", "seq_17367_5" = "STMN1", "seq_13242_134" = "SHANK3", "seq_15325_14" = "GAP43")
+COGNITIVE_VARS <- c("cognitive_test_score", "cdr", "depression_inventory_score")
+MEDICAL_VARS <- c("stroke", "tia", "diabetes", "hypertension", "hyperlipidemia", "coronary_artery_disease", "atrial_fibrillation")
+```
+
+```{r helper-functions}
+# Source helper functions from local copy in thromboinflammation
+source(file.path(THROMBO_DIR, "Analysis/scripts/helpers/R/gnpc_helper_functions.R"), local = TRUE)
+
+# Clogg test for comparing regression coefficients between nested models
+# Tests whether coefficient changed significantly after adding covariate
+clogg_test <- function(beta1, se1, beta2, se2) {
+  if (any(is.na(c(beta1, se1, beta2, se2)))) return(list(z = NA_real_, p = NA_real_, pct_change = NA_real_))
+  z <- (beta1 - beta2) / sqrt(se1^2 + se2^2)
+  p <- 2 * pnorm(-abs(z))
+  pct <- if (beta1 != 0) (beta2 - beta1) / beta1 * 100 else NA_real_
+  list(z = z, p = p, pct_change = pct)
+}
+
+# Run linear model with standardized coefficients and return both base and adjusted results
+run_linear_model_with_clogg <- function(df, outcome_var, predictor, base_covs, adj_cov) {
+  required_vars <- c(outcome_var, predictor, base_covs, adj_cov)
+  if (!all(required_vars %in% colnames(df))) return(NULL)
+  
+  df_clean <- df %>% select(all_of(required_vars)) %>% drop_na()
+  if (nrow(df_clean) < 30 || length(unique(df_clean$sex)) < 2) return(NULL)
+  
+  # Standardize predictor and outcome
+  df_clean$pred_z <- scale(df_clean[[predictor]])[, 1]
+  df_clean$out_z <- scale(df_clean[[outcome_var]])[, 1]
+  
+  tryCatch({
+    # Base model
+    base_formula <- as.formula(paste("out_z ~ pred_z +", paste(base_covs, collapse = " + ")))
+    model_base <- lm(base_formula, data = df_clean)
+    base_coef <- tidy(model_base) %>% filter(term == "pred_z")
+    
+    # Adjusted model (with total_protein)
+    adj_formula <- as.formula(paste("out_z ~ pred_z +", paste(c(base_covs, adj_cov), collapse = " + ")))
+    model_adj <- lm(adj_formula, data = df_clean)
+    adj_coef <- tidy(model_adj) %>% filter(term == "pred_z")
+    
+    # Clogg test
+    clogg <- clogg_test(base_coef$estimate, base_coef$std.error, adj_coef$estimate, adj_coef$std.error)
+    
+    data.frame(
+      n = nrow(df_clean),
+      beta_base = base_coef$estimate,
+      se_base = base_coef$std.error,
+      p_base = base_coef$p.value,
+      beta_adj = adj_coef$estimate,
+      se_adj = adj_coef$std.error,
+      p_adj = adj_coef$p.value,
+      pct_change = clogg$pct_change,
+      clogg_z = clogg$z,
+      clogg_p = clogg$p,
+      stringsAsFactors = FALSE
+    )
+  }, error = function(e) NULL)
+}
+
+# Compute neurodegeneration PC1 score from available markers
+# Ensures PC1 is positively correlated with NRGN (arbitrary but consistent direction)
+compute_neuro_pc1 <- function(df, neuro_markers = names(NEURO_MARKERS)) {
+  df <- as.data.frame(df)  # Convert data.table to data.frame for consistent subsetting
+  available_markers <- intersect(neuro_markers, colnames(df))
+  if (length(available_markers) < 2) return(rep(NA_real_, nrow(df)))
+  marker_matrix <- df[, available_markers, drop = FALSE]
+  complete_rows <- complete.cases(marker_matrix)
+  if (sum(complete_rows) < 30) return(rep(NA_real_, nrow(df)))
+  marker_scaled <- scale(marker_matrix[complete_rows, , drop = FALSE])
+  pca_result <- tryCatch(prcomp(marker_scaled, center = FALSE, scale. = FALSE), error = function(e) NULL)
+  if (is.null(pca_result)) return(rep(NA_real_, nrow(df)))
+  pc1 <- pca_result$x[, 1]
+  # Ensure PC1 is positively correlated with first marker (NRGN)
+  if (cor(pc1, marker_scaled[, 1]) < 0) pc1 <- -pc1
+  result <- rep(NA_real_, nrow(df)); result[complete_rows] <- pc1
+  result
+}
+
+load_cohort_data <- function(cohort_path, subgroup = "all") {
+  meta_file <- file.path(cohort_path, subgroup, paste0(basename(cohort_path), "_", subgroup, "_meta.csv"))
+  expr_file <- file.path(cohort_path, subgroup, paste0(basename(cohort_path), "_", subgroup, "_expr.csv"))
+  if (!file.exists(meta_file) || !file.exists(expr_file)) return(NULL)
+  meta <- fread(meta_file); all_markers <- c(FIBRINOGEN, names(NEURO_MARKERS))
+  expr_cols <- fread(expr_file, nrows = 0); cols_to_read <- intersect(all_markers, colnames(expr_cols))
+  if (length(cols_to_read) == 0) return(NULL)
+  expr <- fread(expr_file, select = c("sample_id", cols_to_read))
+  if (nrow(meta) != nrow(expr)) return(NULL)
+  # meta and expr are bound by row position in prepare_analysis_df(); fail loudly if the row order differs
+  stopifnot(identical(meta$sample_id, expr$sample_id))
+  expr[, sample_id := NULL]
+  list(meta = as.data.frame(meta), expr = as.data.frame(expr))
+}
+
+# CENTRAL DIAGNOSIS DEFINITION
+# Uses Diagnosis_Strict or Diagnosis_Loose based on CONTROL_TYPE parameter
+# Diagnosis columns are created in 04_create_cohorts.Rmd based on disease flags and cognitive status
+# Strict Controls: recruited_control=2, no disease flags, cognitively normal (CDR<=0 or MMSE>=24 or MOCA>=24)
+# Loose Controls: no disease flags, cognitively normal (any recruited_control)
+prepare_analysis_df <- function(cohort_data, matrix_type = "CSF") {
+  if (is.null(cohort_data)) return(NULL)
+  # Select appropriate diagnosis column based on control type
+  diag_col <- if (CONTROL_TYPE == "loose") "Diagnosis_Loose" else "Diagnosis_Strict"
+  df <- bind_cols(cohort_data$meta, cohort_data$expr) %>%
+    mutate(age = as.numeric(age_at_visit), sex = factor(sex, levels = c(1, 2), labels = c("Male", "Female")),
+           diagnosis = case_when(.data[[diag_col]] %in% c("Control", "Healthy Control") ~ "Control",
+                                  .data[[diag_col]] %in% c("AD", "Alzheimer's Disease") ~ "AD",
+                                  .data[[diag_col]] %in% c("MCI", "Mild Cognitive Impairment") ~ "MCI",
+                                  .data[[diag_col]] %in% c("PD", "Parkinson's Disease") ~ "PD",
+                                  .data[[diag_col]] %in% c("FTD", "Frontotemporal Dementia") ~ "FTD", TRUE ~ "Other"),
+           matrix = matrix_type)
+  if (FIBRINOGEN %in% colnames(df)) df$fibrinogen <- as.numeric(df[[FIBRINOGEN]])
+  df
+}
+```
+
+```{r load-all-cohorts}
+cohort_configs <- list(list(path = file.path(DATA_DIR, "first_encounter_csf"), matrix = "CSF"),
+                       list(path = file.path(DATA_DIR, "first_encounter_plasma"), matrix = "Plasma"))
+subgroups <- c("all", "control", "ad", "mci", "pd", "ftd")
+all_cohorts <- list(); cohort_summary <- data.frame()
+apoe_file <- file.path(RAW_DATA_DIR, "GeneticsV1_anonymized.csv"); apoe_data <- NULL
+if (file.exists(apoe_file)) {
+  apoe_raw <- fread(apoe_file)
+  apoe_data <- apoe_raw %>% filter(gene == "APOE") %>% select(sample_id, apoe_variant = variant) %>%
+    mutate(apoe_variant = as.numeric(apoe_variant),
+           apoe_dose = case_when(apoe_variant == 22 ~ -2, apoe_variant %in% c(23, 32) ~ -1, apoe_variant == 33 ~ 0,
+                                  apoe_variant %in% c(34, 43) ~ 1, apoe_variant == 44 ~ 2, TRUE ~ NA_real_),
+           apoe_e4 = case_when(apoe_variant %in% c(34, 43, 44) ~ 1, apoe_variant %in% c(22, 23, 32, 33) ~ 0, TRUE ~ NA_real_))
+}
+for (config in cohort_configs) {
+  for (sg in subgroups) {
+    cohort_data <- load_cohort_data(config$path, sg)
+    if (!is.null(cohort_data)) {
+      df <- prepare_analysis_df(cohort_data, config$matrix)
+      if (!is.null(df) && nrow(df) >= 10) {
+        if (!is.null(apoe_data) && "sample_id" %in% colnames(df)) df <- df %>% left_join(apoe_data, by = "sample_id")
+        key <- paste(config$matrix, sg, sep = "_"); all_cohorts[[key]] <- df
+        cohort_summary <- bind_rows(cohort_summary, data.frame(Matrix = config$matrix, Subgroup = sg, N = nrow(df)))
+      }
+    }
+  }
+}
+n_cohorts <- length(all_cohorts); total_samples <- sum(cohort_summary$N)
+```
+
+# Overview
+
+**Control**: `r ifelse(CONTROL_TYPE == "loose", "Loose", "Strict")` | **Cohorts**: `r n_cohorts` | **N**: `r format(total_samples, big.mark = ",")`
+
+```{r table-cohort-summary, results='asis'}
+cohort_summary %>% mutate(Subgroup = str_to_title(Subgroup)) %>%
+  pivot_wider(names_from = Matrix, values_from = N, values_fill = 0) %>%
+  kable(caption = paste0("Table ", next_tab(), ": Sample Sizes")) %>% kable_styling(full_width = FALSE)
+```
+
+---
+
+# 1. Fibrinogen Distribution (Script 06: 2.1-2.3)
+
+```{r figure-distribution, fig.width=8, fig.height=6}
+plot_data <- map_dfr(names(all_cohorts)[grepl("_all$", names(all_cohorts))], function(key) {
+  df <- all_cohorts[[key]]; if (!"fibrinogen" %in% colnames(df)) return(NULL)
+  df %>% select(fibrinogen, diagnosis, matrix) %>% filter(!is.na(fibrinogen), diagnosis != "Other")
+})
+
+# Helper function to create diagnosis boxplot with Tukey annotations
+create_diagnosis_boxplot <- function(data, title_suffix = "") {
+  library(ggsignif)
+  
+  data$diagnosis <- factor(data$diagnosis, levels = c("Control", "AD", "MCI", "PD", "FTD"))
+  
+  # Compute Tukey HSD
+  grp_counts <- table(data$diagnosis)
+  valid_groups <- names(grp_counts[grp_counts >= 10])
+  if (length(valid_groups) < 2) return(NULL)
+  
+  data_filtered <- data %>% filter(diagnosis %in% valid_groups) %>% mutate(diagnosis = droplevels(diagnosis))
+  tukey_result <- TukeyHSD(aov(fibrinogen ~ diagnosis, data = data_filtered))$diagnosis
+  tukey_df <- as.data.frame(tukey_result) %>% rownames_to_column("Comparison") %>%
+    filter(grepl("Control", Comparison)) %>%
+    mutate(p_tukey = `p adj`, group2 = gsub("-Control", "", Comparison),
+           p.signif = case_when(p_tukey < 0.0001 ~ "****", p_tukey < 0.001 ~ "***",
+                                p_tukey < 0.01 ~ "**", p_tukey < 0.05 ~ "*", TRUE ~ "ns"))
+  
+  # Create plot
+  p <- ggplot(data_filtered, aes(x = diagnosis, y = fibrinogen, fill = diagnosis)) +
+    geom_boxplot(alpha = 0.7, outlier.shape = 16, outlier.size = 1.5, outlier.alpha = 0.5) +
+    scale_fill_manual(values = COLORS_DIAGNOSIS) +
+    labs(x = NULL, y = expression(log[2](Fibrinogen)), fill = NULL,
+         title = paste0("Fibrinogen by Diagnosis", title_suffix),
+         caption = "Tukey HSD: * q<0.05, ** q<0.01, *** q<0.001, **** q<0.0001") + 
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          plot.caption = element_text(hjust = 0, size = 9, face = "italic"),
+          legend.position = "none")
+  
+  # Add significance bars
+  if (nrow(tukey_df) > 0) {
+    y_max <- max(data_filtered$fibrinogen, na.rm = TRUE)
+    y_min <- min(data_filtered$fibrinogen, na.rm = TRUE)
+    y_step <- (y_max - y_min) * 0.08
+    
+    for (i in seq_len(nrow(tukey_df))) {
+      row <- tukey_df[i, ]
+      group_pos <- which(levels(data_filtered$diagnosis) == row$group2)
+      y_pos <- y_max + y_step * group_pos
+      p <- p + geom_signif(comparisons = list(c("Control", row$group2)), annotations = row$p.signif,
+                           y_position = y_pos, tip_length = 0.01, textsize = 3.5, vjust = 0.1, map_signif_level = FALSE)
+    }
+  }
+  return(p)
+}
+
+# Figure 6D: CSF only
+if (nrow(plot_data) > 0 && "CSF" %in% plot_data$matrix) {
+  csf_data <- plot_data %>% filter(matrix == "CSF")
+  p_csf <- create_diagnosis_boxplot(csf_data, " (CSF)")
+  if (!is.null(p_csf)) {
+    print(p_csf)
+    ggsave(file.path(MANUSCRIPT_FIGURES_MAIN, "Figure 6 - D - GNPC Fibrinogen By Diagnosis CSF.png"), p_csf, width = 8, height = 6, dpi = 600)
+    ggsave(file.path(MANUSCRIPT_FIGURES_MAIN, "Figure 6 - D - GNPC Fibrinogen By Diagnosis CSF.svg"), p_csf, width = 8, height = 6)
+  }
+}
+
+# Extended Data Figure 9F: Plasma
+if (nrow(plot_data) > 0 && "Plasma" %in% plot_data$matrix) {
+  plasma_data <- plot_data %>% filter(matrix == "Plasma")
+  p_plasma <- create_diagnosis_boxplot(plasma_data, " (Plasma)")
+  if (!is.null(p_plasma)) {
+    print(p_plasma)
+    ggsave(file.path(MANUSCRIPT_FIGURES_EXT, "Extended Data Figure 9 - F - GNPC Fibrinogen By Diagnosis Plasma.png"), p_plasma, width = 8, height = 6, dpi = 600)
+    ggsave(file.path(MANUSCRIPT_FIGURES_EXT, "Extended Data Figure 9 - F - GNPC Fibrinogen By Diagnosis Plasma.svg"), p_plasma, width = 8, height = 6)
+  }
+}
+```
+
+```{r diagnosis-stats}
+posthoc_results <- map_dfr(unique(plot_data$matrix), function(mat) {
+  df_mat <- plot_data %>% filter(matrix == mat) %>% mutate(diagnosis = factor(diagnosis, levels = c("Control", "AD", "MCI", "PD", "FTD")))
+  grp_counts <- table(df_mat$diagnosis); valid_groups <- names(grp_counts[grp_counts >= 10])
+  if (length(valid_groups) < 2) return(NULL)
+  df_mat <- df_mat %>% filter(diagnosis %in% valid_groups) %>% mutate(diagnosis = droplevels(diagnosis))
+  tukey_result <- TukeyHSD(aov(fibrinogen ~ diagnosis, data = df_mat))$diagnosis
+  as.data.frame(tukey_result) %>% rownames_to_column("Comparison") %>% filter(grepl("Control", Comparison)) %>%
+    mutate(Matrix = mat, mean_diff = round(diff, 3), p_tukey = `p adj`) %>% select(Matrix, Comparison, mean_diff, p_tukey)
+})
+```
+
+```{r table-posthoc, results='asis'}
+if (nrow(posthoc_results) > 0) {
+  posthoc_results <- posthoc_results %>% mutate(Analysis = "Diagnosis PostHoc", .before = 1)
+  posthoc_results %>% mutate(p_tukey = formatC(p_tukey, format = "e", digits = 2), Sig = ifelse(as.numeric(p_tukey) < 0.05, "*", "")) %>%
+    kable(caption = paste0("Table ", next_tab(), ": Tukey HSD vs Control")) %>% kable_styling(full_width = FALSE) %>% print()
+}
+```
+
+---
+
+# 2. Fibrinogen → Neurodegeneration with Total Protein Adjustment (Clogg Test)
+
+All models compare base (age + sex) vs adjusted (age + sex + total_protein) using Clogg test.
+
+```{r neuro-regressions-tp}
+run_neuro_analysis_with_clogg <- function(df, cohort_name) {
+  if (!"total_protein" %in% colnames(df)) {
+    cat("Warning: total_protein not available for", cohort_name, "\n")
+    return(data.frame())
+  }
+  
+  available_markers <- intersect(names(NEURO_MARKERS), colnames(df))
+  results <- data.frame()
+  
+  # Individual markers
+  for (marker in available_markers) {
+    result <- run_linear_model_with_clogg(df, marker, "fibrinogen", c("age", "sex"), "total_protein")
+    if (!is.null(result)) {
+      result$Cohort <- cohort_name
+      result$Marker <- NEURO_MARKERS[marker]
+      results <- bind_rows(results, result)
+    }
+  }
+  
+  # Neurodegeneration PC1 score
+  df$neuro_pc1 <- compute_neuro_pc1(df)
+  pc1_result <- run_linear_model_with_clogg(df, "neuro_pc1", "fibrinogen", c("age", "sex"), "total_protein")
+  if (!is.null(pc1_result)) {
+    pc1_result$Cohort <- cohort_name
+    pc1_result$Marker <- "Neuro_PC1"
+    results <- bind_rows(results, pc1_result)
+  }
+  
+  results
+}
+
+# Run only on Controls (strict controls - no AD, no disease)
+neuro_results <- data.frame()
+if ("CSF_control" %in% names(all_cohorts)) {
+  ctrl_res <- run_neuro_analysis_with_clogg(all_cohorts[["CSF_control"]], "Control")
+  if (nrow(ctrl_res) > 0) neuro_results <- bind_rows(neuro_results, ctrl_res)
+}
+
+if (nrow(neuro_results) > 0) {
+  neuro_results <- neuro_results %>%
+    mutate(p_fdr_base = p.adjust(p_base, method = "BH"),
+           p_fdr_adj = p.adjust(p_adj, method = "BH"),
+           clogg_sig = ifelse(clogg_p < 0.05, "Yes", "No"))
+}
+```
+
+```{r table-neuro-tp, results='asis'}
+if (nrow(neuro_results) > 0) {
+  cat("### Interpretation\n")
+  cat("- **β_base**: Coefficient from model with age + sex only\n")
+  cat("- **β_adj**: Coefficient from model with age + sex + total_protein\n")
+  cat("- **% Δ**: Percent change in coefficient after adjustment\n")
+  cat("- **Clogg p**: p-value testing if coefficients are significantly different (p < 0.05 = coefficient changed)\n\n")
+  
+  sig_rows <- which(neuro_results$p_fdr_adj < 0.05)
+  tbl <- neuro_results %>%
+    select(Cohort, Marker, n, beta_base, p_base, beta_adj, p_adj, pct_change, clogg_p, clogg_sig) %>%
+    mutate(beta_base = round(beta_base, 3), beta_adj = round(beta_adj, 3), pct_change = round(pct_change, 1),
+           p_base = formatC(p_base, format = "e", digits = 2), p_adj = formatC(p_adj, format = "e", digits = 2),
+           clogg_p = formatC(clogg_p, format = "e", digits = 2)) %>%
+    rename(`β_base` = beta_base, `p_base` = p_base, `β_adj` = beta_adj, `p_adj` = p_adj,
+           `% Δ` = pct_change, `Clogg p` = clogg_p, `Changed?` = clogg_sig) %>%
+    kable(caption = paste0("Table ", next_tab(), ": CSF Fibrinogen → Neurodegeneration (Total Protein Sensitivity)")) %>%
+    kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  write_csv(neuro_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_2_Neuro_TotalProtein.csv")))
+  
+  # Summary
+  n_changed <- sum(neuro_results$clogg_sig == "Yes", na.rm = TRUE)
+  cat("\n**Summary**: ", n_changed, " of ", nrow(neuro_results), 
+      " associations were significantly changed by total protein adjustment (Clogg p < 0.05).\n")
+}
+```
+
+## 2.1 Scatter Plots: Fibrinogen → Neurodegeneration
+
+```{r scatter-neuro, fig.width=10, fig.height=8}
+scatter_plots <- list()
+if ("CSF_control" %in% names(all_cohorts)) {
+  df_ctrl <- all_cohorts[["CSF_control"]]
+  available_markers <- intersect(names(NEURO_MARKERS), colnames(df_ctrl))
+  for (marker in available_markers) {
+    df_plot <- df_ctrl %>% select(fibrinogen, all_of(marker)) %>% drop_na()
+    if (nrow(df_plot) < 30) next
+    df_plot$fib_z <- scale(df_plot$fibrinogen)[, 1]; df_plot$marker_z <- scale(df_plot[[marker]])[, 1]
+    marker_result <- neuro_results %>% filter(Cohort == "Control", Marker == NEURO_MARKERS[marker])
+    subtitle_text <- if (nrow(marker_result) > 0) paste0("β = ", round(marker_result$beta_base[1], 3), ", p = ", formatC(marker_result$p_base[1], format = "e", digits = 2)) else ""
+    scatter_plots[[marker]] <- ggplot(df_plot, aes(x = fib_z, y = marker_z)) +
+      geom_point(alpha = 0.5, color = COLOR_PALETTE$Validation) + 
+      geom_smooth(method = "lm", se = TRUE, color = COLOR_PALETTE$Validation, fill = COLOR_PALETTE$Validation, alpha = 0.2) +
+      labs(x = "Fibrinogen (z)", y = paste0(NEURO_MARKERS[marker], " (z)"), title = NEURO_MARKERS[marker], subtitle = subtitle_text) +
+      theme_minimal(base_size = 10)
+  }
+}
+if (length(scatter_plots) > 0) {
+  p_scatter <- wrap_plots(scatter_plots, ncol = 2) + plot_annotation(title = "Fibrinogen → Neurodegeneration (Control)", theme = theme(plot.title = element_text(hjust = 0.5, face = "bold")))
+  print(p_scatter)
+  ggsave(file.path(FIGURES_DIR, paste0(FILE_PREFIX, "_2_Neuro_Scatter.png")), p_scatter, width = 10, height = 8, dpi = 600)
+}
+```
+
+## 2.2 Forest Plot: Neurodegeneration Associations
+
+```{r forest-neuro, fig.width=8, fig.height=6}
+if (nrow(neuro_results) > 0) {
+  forest_data <- neuro_results %>% mutate(
+    ci_low = beta_base - 1.96 * se_base, ci_high = beta_base + 1.96 * se_base,
+    sig = ifelse(p_fdr_base < 0.05, "FDR < 0.05", "NS"),
+    label = paste0(Cohort, ": ", Marker))
+  p_forest <- ggplot(forest_data, aes(x = beta_base, y = reorder(label, beta_base), color = sig)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+    geom_errorbarh(aes(xmin = ci_low, xmax = ci_high), height = 0.2) +
+    geom_point(size = 3) +
+    scale_color_manual(values = c("FDR < 0.05" = COLOR_PALETTE$Validation, "NS" = COLOR_PALETTE$Neutral), name = "Significance") +
+    labs(x = "Standardized β (95% CI)", y = NULL, title = "CSF Fibrinogen → Neurodegeneration Markers",
+         subtitle = "Age and sex adjusted") +
+    theme_minimal(base_size = 12) + theme(legend.position = "bottom")
+  print(p_forest)
+  ggsave(file.path(FIGURES_DIR, paste0(FILE_PREFIX, "_2_Neuro_Forest.png")), p_forest, width = 8, height = 6, dpi = 600)
+}
+```
+
+---
+
+# 3. Plasma Specificity (Script 06: 3.2)
+
+Plasma fibrinogen should show null associations with CSF neurodegeneration markers (CNS compartment specificity).
+
+```{r plasma-specificity}
+# Run only on Controls (strict controls - no AD, no disease)
+plasma_fib_results <- data.frame()
+for (subgroup in c("control")) {
+  csf_key <- paste0("CSF_", subgroup); plasma_key <- paste0("Plasma_", subgroup)
+  if (!csf_key %in% names(all_cohorts) || !plasma_key %in% names(all_cohorts)) next
+  csf_df <- all_cohorts[[csf_key]]; plasma_df <- all_cohorts[[plasma_key]]
+  if (!"person_id" %in% colnames(csf_df) || !"person_id" %in% colnames(plasma_df)) next
+  matched_ids <- intersect(csf_df$person_id, plasma_df$person_id)
+  if (length(matched_ids) < 30) next
+  csf_matched <- csf_df %>% filter(person_id %in% matched_ids) %>% select(person_id, age, sex, any_of(names(NEURO_MARKERS)))
+  plasma_matched <- plasma_df %>% filter(person_id %in% matched_ids) %>% select(person_id, plasma_fib = all_of(FIBRINOGEN))
+  df_matched <- csf_matched %>% inner_join(plasma_matched, by = "person_id") %>% filter(!is.na(age), !is.na(sex))
+  if (nrow(df_matched) < 30) next
+  for (marker in intersect(names(NEURO_MARKERS), colnames(df_matched))) {
+    df_clean <- df_matched %>% select(all_of(c(marker, "plasma_fib", "age", "sex"))) %>% drop_na()
+    if (nrow(df_clean) < 30 || length(unique(df_clean$sex)) < 2) next
+    tryCatch({
+      df_clean$plasma_fib_z <- scale(df_clean$plasma_fib)[, 1]; df_clean$marker_z <- scale(df_clean[[marker]])[, 1]
+      model <- lm(marker_z ~ plasma_fib_z + age + sex, data = df_clean)
+      fib_row <- tidy(model) %>% filter(term == "plasma_fib_z")
+      plasma_fib_results <- bind_rows(plasma_fib_results, fib_row %>% mutate(n = nrow(df_clean), Subgroup = str_to_title(subgroup), Marker = NEURO_MARKERS[marker]))
+    }, error = function(e) NULL)
+  }
+}
+if (nrow(plasma_fib_results) > 0) plasma_fib_results <- plasma_fib_results %>% mutate(p_fdr = p.adjust(p.value, method = "BH"))
+```
+
+```{r table-plasma, results='asis'}
+if (nrow(plasma_fib_results) > 0) {
+  sig_rows <- which(plasma_fib_results$p_fdr < 0.05)
+  tbl <- plasma_fib_results %>% select(Subgroup, Marker, n, estimate, std.error, p.value, p_fdr) %>%
+    mutate(estimate = round(estimate, 3), std.error = round(std.error, 3),
+           p.value = formatC(p.value, format = "e", digits = 2), p_fdr = formatC(p_fdr, format = "e", digits = 2)) %>%
+    rename(`β_std` = estimate, SE = std.error, `p-value` = p.value, `FDR q` = p_fdr) %>%
+    kable(caption = paste0("Table ", next_tab(), ": Plasma Fibrinogen → CSF Neurodegeneration (Null Expected)")) %>% kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  write_csv(plasma_fib_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_3a_Plasma_to_CSF_Specificity.csv")))
+  
+  # Export to manuscript-ready location (Supplementary Table 13)
+  if (CONTROL_TYPE == "strict") {
+    supp_table_13 <- plasma_fib_results %>%
+      select(Subgroup, Marker, n, estimate, std.error, p.value, p_fdr) %>%
+      rename(`Beta (std)` = estimate, SE = std.error, `p-value` = p.value, `FDR q` = p_fdr)
+    write_csv(supp_table_13, file.path(MANUSCRIPT_TABLES_SUPP,
+              paste0("Supplementary Table ", SUPP_TABLE_PLASMA_SPEC, " - Plasma Fibrinogen CSF Neurodegeneration.csv")))
+  }
+} else { cat("No matched plasma-CSF samples available for specificity test.\n") }
+```
+
+## 3.2 CSF/Plasma Fibrinogen Ratio → CSF Neurodegeneration (with Total Protein Adjustment)
+
+The CSF/Plasma fibrinogen ratio should predict CSF neurodegeneration markers. Clogg test compares base (age + sex) vs adjusted (age + sex + total_protein).
+
+```{r ratio-to-csf-tp}
+# Load ratio cohorts - Controls only
+ratio_cohorts <- list()
+ratio_base_path <- file.path(DATA_DIR, "csf_plasma_ratio")
+for (subgroup in c("control")) {
+  meta_file <- file.path(ratio_base_path, subgroup, paste0("csf_plasma_ratio_", subgroup, "_meta.csv"))
+  expr_file <- file.path(ratio_base_path, subgroup, paste0("csf_plasma_ratio_", subgroup, "_expr.csv"))
+  if (file.exists(meta_file) && file.exists(expr_file)) {
+    meta <- fread(meta_file); expr_cols <- fread(expr_file, nrows = 0)
+    cols_to_read <- c("sample_id", intersect(c(FIBRINOGEN, names(NEURO_MARKERS)), colnames(expr_cols)))
+    expr <- fread(expr_file, select = cols_to_read)
+    ratio_cohorts[[paste0("Ratio_", subgroup)]] <- meta %>% left_join(expr, by = "sample_id") %>%
+      mutate(age = as.numeric(age_at_visit), sex = factor(sex, levels = c(1, 2), labels = c("Male", "Female")),
+             fibrinogen_ratio = as.numeric(.data[[FIBRINOGEN]])) %>% filter(!is.na(age), !is.na(sex), !is.na(fibrinogen_ratio))
+  }
+}
+
+# Ratio → CSF Neuro with Clogg test - Controls only
+ratio_to_csf_results <- data.frame()
+for (subgroup in c("control")) {
+  ratio_key <- paste0("Ratio_", subgroup); csf_key <- paste0("CSF_", subgroup)
+  if (!ratio_key %in% names(ratio_cohorts) || !csf_key %in% names(all_cohorts)) next
+  ratio_df <- ratio_cohorts[[ratio_key]]; csf_df <- all_cohorts[[csf_key]]
+  if (!"person_id" %in% colnames(ratio_df) || !"person_id" %in% colnames(csf_df)) next
+  matched_ids <- intersect(ratio_df$person_id, csf_df$person_id)
+  if (length(matched_ids) < 30) next
+  
+  # Get total_protein from CSF cohort
+  ratio_matched <- ratio_df %>% filter(person_id %in% matched_ids) %>% 
+    select(person_id, fibrinogen_ratio, age, sex) %>% distinct(person_id, .keep_all = TRUE)
+  csf_matched <- csf_df %>% filter(person_id %in% matched_ids) %>% 
+    select(person_id, any_of(c(names(NEURO_MARKERS), "total_protein"))) %>% distinct(person_id, .keep_all = TRUE)
+  df_matched <- ratio_matched %>% inner_join(csf_matched, by = "person_id") %>% filter(!is.na(age), !is.na(sex))
+  if (nrow(df_matched) < 30) next
+  
+  has_total_protein <- "total_protein" %in% colnames(df_matched)
+  
+  # Individual markers with Clogg test
+  for (marker in intersect(names(NEURO_MARKERS), colnames(df_matched))) {
+    if (has_total_protein) {
+      result <- run_linear_model_with_clogg(df_matched, marker, "fibrinogen_ratio", c("age", "sex"), "total_protein")
+      if (!is.null(result)) {
+        result$Subgroup <- str_to_title(subgroup)
+        result$Marker <- NEURO_MARKERS[marker]
+        ratio_to_csf_results <- bind_rows(ratio_to_csf_results, result)
+      }
+    } else {
+      # Fallback to base model only if no total_protein
+      df_clean <- df_matched %>% select(all_of(c(marker, "fibrinogen_ratio", "age", "sex"))) %>% drop_na()
+      if (nrow(df_clean) >= 30 && length(unique(df_clean$sex)) >= 2) {
+        tryCatch({
+          df_clean$ratio_z <- scale(df_clean$fibrinogen_ratio)[, 1]; df_clean$marker_z <- scale(df_clean[[marker]])[, 1]
+          model <- lm(marker_z ~ ratio_z + age + sex, data = df_clean)
+          fib_row <- tidy(model) %>% filter(term == "ratio_z")
+          ratio_to_csf_results <- bind_rows(ratio_to_csf_results, data.frame(
+            n = nrow(df_clean), beta_base = fib_row$estimate, se_base = fib_row$std.error, p_base = fib_row$p.value,
+            beta_adj = NA, se_adj = NA, p_adj = NA, pct_change = NA, clogg_z = NA, clogg_p = NA,
+            Subgroup = str_to_title(subgroup), Marker = NEURO_MARKERS[marker]))
+        }, error = function(e) NULL)
+      }
+    }
+  }
+  
+  # Neurodegeneration PC1 score with Clogg test
+  df_matched$neuro_pc1 <- compute_neuro_pc1(df_matched)
+  if (has_total_protein) {
+    pc1_result <- run_linear_model_with_clogg(df_matched, "neuro_pc1", "fibrinogen_ratio", c("age", "sex"), "total_protein")
+    if (!is.null(pc1_result)) {
+      pc1_result$Subgroup <- str_to_title(subgroup)
+      pc1_result$Marker <- "Neuro_PC1"
+      ratio_to_csf_results <- bind_rows(ratio_to_csf_results, pc1_result)
+    }
+  }
+}
+
+if (nrow(ratio_to_csf_results) > 0) {
+  ratio_to_csf_results <- ratio_to_csf_results %>%
+    mutate(p_fdr_base = p.adjust(p_base, method = "BH"),
+           p_fdr_adj = p.adjust(p_adj, method = "BH"),
+           clogg_sig = ifelse(clogg_p < 0.05, "Yes", "No"))
+}
+```
+
+```{r table-ratio-to-csf-tp, results='asis'}
+if (nrow(ratio_to_csf_results) > 0) {
+  cat("### Interpretation\n")
+  cat("- **β_base**: Coefficient from model with age + sex only\n")
+  cat("- **β_adj**: Coefficient from model with age + sex + total_protein\n")
+  cat("- **Clogg p ≥ 0.05**: Coefficient NOT significantly changed by adjustment\n\n")
+  
+  sig_rows <- which(ratio_to_csf_results$p_fdr_adj < 0.05)
+  tbl <- ratio_to_csf_results %>%
+    select(Subgroup, Marker, n, beta_base, p_base, beta_adj, p_adj, pct_change, clogg_p, clogg_sig) %>%
+    mutate(beta_base = round(beta_base, 3), beta_adj = round(beta_adj, 3), pct_change = round(pct_change, 1),
+           p_base = formatC(p_base, format = "e", digits = 2), p_adj = formatC(p_adj, format = "e", digits = 2),
+           clogg_p = formatC(clogg_p, format = "e", digits = 2)) %>%
+    rename(`β_base` = beta_base, `p_base` = p_base, `β_adj` = beta_adj, `p_adj` = p_adj,
+           `% Δ` = pct_change, `Clogg p` = clogg_p, `Changed?` = clogg_sig) %>%
+    kable(caption = paste0("Table ", next_tab(), ": CSF/Plasma Ratio → Neurodegeneration (Total Protein Sensitivity)")) %>%
+    kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  write_csv(ratio_to_csf_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_3b_Ratio_TotalProtein.csv")))
+  
+  # Summary
+  n_changed <- sum(ratio_to_csf_results$clogg_sig == "Yes", na.rm = TRUE)
+  cat("\n**Summary**: ", n_changed, " of ", nrow(ratio_to_csf_results), 
+      " associations were significantly changed by total protein adjustment.\n")
+} else { cat("No ratio cohort data available.\n") }
+```
+
+---
+
+# 4. Medical History with Total Protein Adjustment (Clogg Test)
+
+```{r medical-analysis-tp}
+# Logistic regression with Clogg test for total protein adjustment
+run_logistic_with_clogg <- function(df, outcome_var, predictor = "fibrinogen", base_covs = c("age", "sex"), adj_cov = "total_protein") {
+  required_vars <- c(outcome_var, predictor, base_covs, adj_cov)
+  if (!all(required_vars %in% colnames(df))) return(NULL)
+  
+  df_clean <- df %>% select(all_of(required_vars)) %>% drop_na() %>%
+    mutate(across(all_of(outcome_var), ~ifelse(. == 1, 1, ifelse(. == 0, 0, NA)))) %>% drop_na()
+  
+  if (length(unique(df_clean[[outcome_var]])) < 2 || nrow(df_clean) < 30 || length(unique(df_clean$sex)) < 2) return(NULL)
+  
+  tryCatch({
+    # Base model
+    base_formula <- as.formula(paste(outcome_var, "~", predictor, "+", paste(base_covs, collapse = " + ")))
+    model_base <- glm(base_formula, data = df_clean, family = binomial())
+    base_coef <- tidy(model_base, exponentiate = FALSE) %>% filter(term == predictor)
+    base_or <- tidy(model_base, exponentiate = TRUE) %>% filter(term == predictor)
+    
+    # Adjusted model
+    adj_formula <- as.formula(paste(outcome_var, "~", predictor, "+", paste(c(base_covs, adj_cov), collapse = " + ")))
+    model_adj <- glm(adj_formula, data = df_clean, family = binomial())
+    adj_coef <- tidy(model_adj, exponentiate = FALSE) %>% filter(term == predictor)
+    adj_or <- tidy(model_adj, exponentiate = TRUE) %>% filter(term == predictor)
+    
+    # Clogg test on log-odds scale
+    clogg <- clogg_test(base_coef$estimate, base_coef$std.error, adj_coef$estimate, adj_coef$std.error)
+    
+    data.frame(
+      n = nrow(df_clean),
+      n_cases = sum(df_clean[[outcome_var]] == 1),
+      outcome = outcome_var,
+      OR_base = base_or$estimate,
+      p_base = base_coef$p.value,
+      OR_adj = adj_or$estimate,
+      p_adj = adj_coef$p.value,
+      pct_change = clogg$pct_change,
+      clogg_z = clogg$z,
+      clogg_p = clogg$p,
+      stringsAsFactors = FALSE
+    )
+  }, error = function(e) NULL)
+}
+
+# Run on ALL cohorts (full sample) to test vascular comorbidity associations
+# This addresses manuscript claim: "Fibrinogen showed no significant association with history of stroke or hypertension"
+all_cohort_keys <- names(all_cohorts)[grepl("_all$", names(all_cohorts))]
+med_results <- map_dfr(all_cohort_keys, function(key) {
+  df <- all_cohorts[[key]]; parts <- str_split(key, "_", n = 2)[[1]]
+  
+  # Check if total_protein available
+  has_tp <- "total_protein" %in% colnames(df)
+  
+  map_dfr(intersect(MEDICAL_VARS, colnames(df)), function(med_var) {
+    if (has_tp) {
+      result <- run_logistic_with_clogg(df, med_var, "fibrinogen", c("age", "sex"), "total_protein")
+    } else {
+      # Fallback to base model only
+      result <- run_logistic(df, med_var, "fibrinogen", c("age", "sex"))
+      if (!is.null(result)) {
+        result <- result %>% mutate(OR_base = estimate, p_base = p.value, OR_adj = NA, p_adj = NA, 
+                                     pct_change = NA, clogg_z = NA, clogg_p = NA) %>%
+          select(-estimate, -std.error, -statistic, -p.value, -term)
+      }
+    }
+    if (!is.null(result)) {
+      result %>% mutate(Matrix = parts[1], Subgroup = str_to_title(parts[2]), 
+                        Condition = str_to_title(gsub("_", " ", med_var)))
+    }
+  })
+})
+
+if (nrow(med_results) > 0) {
+  med_results <- med_results %>%
+    mutate(p_fdr_base = p.adjust(p_base, method = "BH"),
+           p_fdr_adj = p.adjust(p_adj, method = "BH"),
+           clogg_sig = ifelse(clogg_p < 0.05, "Yes", "No"))
+}
+```
+
+```{r table-medical-tp, results='asis'}
+if (nrow(med_results) > 0) {
+  cat("### Interpretation\n")
+  cat("- **OR_base**: Odds ratio from model with age + sex only\n")
+  cat("- **OR_adj**: Odds ratio from model with age + sex + total_protein\n")
+  cat("- **Clogg p ≥ 0.05**: Effect NOT significantly changed by adjustment\n\n")
+  
+  sig_rows <- which(med_results$p_fdr_adj < 0.05)
+  tbl <- med_results %>%
+    select(Matrix, Subgroup, Condition, n, n_cases, OR_base, p_base, OR_adj, p_adj, pct_change, clogg_p, clogg_sig) %>%
+    mutate(OR_base = round(OR_base, 2), OR_adj = round(OR_adj, 2), pct_change = round(pct_change, 1),
+           p_base = formatC(p_base, format = "e", digits = 2), p_adj = formatC(p_adj, format = "e", digits = 2),
+           clogg_p = formatC(clogg_p, format = "e", digits = 2)) %>%
+    rename(`OR_base` = OR_base, `p_base` = p_base, `OR_adj` = OR_adj, `p_adj` = p_adj,
+           `% Δ` = pct_change, `Clogg p` = clogg_p, `Changed?` = clogg_sig) %>%
+    kable(caption = paste0("Table ", next_tab(), ": Medical History (Total Protein Sensitivity)")) %>%
+    kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl %>% scroll_box(height = "400px"))
+  write_csv(med_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_4_Medical_TotalProtein.csv")))
+  
+  # Summary
+  n_changed <- sum(med_results$clogg_sig == "Yes", na.rm = TRUE)
+  cat("\n**Summary**: ", n_changed, " of ", nrow(med_results), 
+      " associations were significantly changed by total protein adjustment.\n")
+} else { cat("No medical history data available.\n") }
+```
+
+---
+
+# 5. APOE Analysis with Total Protein Adjustment (Clogg Test)
+
+```{r apoe-analysis-tp}
+# Run only on Control cohorts (strict controls - no AD, no disease)
+control_cohort_keys <- names(all_cohorts)[grepl("_control$", names(all_cohorts))]
+apoe_results <- map_dfr(control_cohort_keys, function(key) {
+  df <- all_cohorts[[key]]; parts <- str_split(key, "_", n = 2)[[1]]
+  if (!all(c("apoe_e4", "fibrinogen", "age", "sex") %in% colnames(df))) return(NULL)
+  
+  has_tp <- "total_protein" %in% colnames(df)
+  
+  if (has_tp) {
+    df_clean <- df %>% select(fibrinogen, apoe_e4, age, sex, total_protein) %>% drop_na()
+    if (nrow(df_clean) < 30 || length(unique(df_clean$apoe_e4)) < 2) return(NULL)
+    
+    tryCatch({
+      # Base model
+      model_base <- lm(fibrinogen ~ apoe_e4 + age + sex, data = df_clean)
+      base_coef <- tidy(model_base) %>% filter(term == "apoe_e4")
+      
+      # Adjusted model
+      model_adj <- lm(fibrinogen ~ apoe_e4 + age + sex + total_protein, data = df_clean)
+      adj_coef <- tidy(model_adj) %>% filter(term == "apoe_e4")
+      
+      # Clogg test
+      clogg <- clogg_test(base_coef$estimate, base_coef$std.error, adj_coef$estimate, adj_coef$std.error)
+      
+      data.frame(
+        n = nrow(df_clean),
+        beta_base = base_coef$estimate,
+        se_base = base_coef$std.error,
+        p_base = base_coef$p.value,
+        beta_adj = adj_coef$estimate,
+        se_adj = adj_coef$std.error,
+        p_adj = adj_coef$p.value,
+        pct_change = clogg$pct_change,
+        clogg_z = clogg$z,
+        clogg_p = clogg$p,
+        Matrix = parts[1],
+        Subgroup = str_to_title(parts[2]),
+        stringsAsFactors = FALSE
+      )
+    }, error = function(e) NULL)
+  } else {
+    # Fallback to base model only
+    df_clean <- df %>% select(fibrinogen, apoe_e4, age, sex) %>% drop_na()
+    if (nrow(df_clean) < 30 || length(unique(df_clean$apoe_e4)) < 2) return(NULL)
+    model <- lm(fibrinogen ~ apoe_e4 + age + sex, data = df_clean)
+    base_coef <- tidy(model) %>% filter(term == "apoe_e4")
+    data.frame(
+      n = nrow(df_clean),
+      beta_base = base_coef$estimate,
+      se_base = base_coef$std.error,
+      p_base = base_coef$p.value,
+      beta_adj = NA, se_adj = NA, p_adj = NA,
+      pct_change = NA, clogg_z = NA, clogg_p = NA,
+      Matrix = parts[1],
+      Subgroup = str_to_title(parts[2]),
+      stringsAsFactors = FALSE
+    )
+  }
+})
+
+if (nrow(apoe_results) > 0) {
+  apoe_results <- apoe_results %>%
+    mutate(p_fdr_base = p.adjust(p_base, method = "BH"),
+           p_fdr_adj = p.adjust(p_adj, method = "BH"),
+           clogg_sig = ifelse(clogg_p < 0.05, "Yes", "No"))
+}
+```
+
+```{r table-apoe-tp, results='asis'}
+if (nrow(apoe_results) > 0) {
+  cat("### Interpretation\n")
+  cat("- **β_base**: APOE e4 effect from model with age + sex only\n")
+  cat("- **β_adj**: APOE e4 effect from model with age + sex + total_protein\n")
+  cat("- **Clogg p ≥ 0.05**: Effect NOT significantly changed by adjustment\n\n")
+  
+  sig_rows <- which(apoe_results$p_fdr_adj < 0.05)
+  tbl <- apoe_results %>%
+    select(Matrix, Subgroup, n, beta_base, p_base, beta_adj, p_adj, pct_change, clogg_p, clogg_sig) %>%
+    mutate(beta_base = round(beta_base, 3), beta_adj = round(beta_adj, 3), pct_change = round(pct_change, 1),
+           p_base = formatC(p_base, format = "e", digits = 2), p_adj = formatC(p_adj, format = "e", digits = 2),
+           clogg_p = formatC(clogg_p, format = "e", digits = 2)) %>%
+    rename(`β_base` = beta_base, `p_base` = p_base, `β_adj` = beta_adj, `p_adj` = p_adj,
+           `% Δ` = pct_change, `Clogg p` = clogg_p, `Changed?` = clogg_sig) %>%
+    kable(caption = paste0("Table ", next_tab(), ": APOE e4 → Fibrinogen (Total Protein Sensitivity)")) %>%
+    kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  write_csv(apoe_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_5_APOE_TotalProtein.csv")))
+  
+  # Summary
+  n_changed <- sum(apoe_results$clogg_sig == "Yes", na.rm = TRUE)
+  cat("\n**Summary**: ", n_changed, " of ", nrow(apoe_results), 
+      " associations were significantly changed by total protein adjustment.\n")
+}
+```
+
+## 5.2 APOE e4 Attenuation Test (Supplementary Table 18)
+
+Test whether APOE e4 carrier status attenuates fibrinogen → neurodegeneration associations.
+Compare models with and without APOE e4 adjustment using Clogg test.
+
+```{r apoe-attenuation}
+# Clogg test function for comparing coefficients
+clogg_test <- function(beta1, se1, beta2, se2) {
+  if (any(is.na(c(beta1, se1, beta2, se2)))) return(list(z = NA_real_, p = NA_real_, pct_change = NA_real_))
+  z <- (beta1 - beta2) / sqrt(se1^2 + se2^2)
+  p <- 2 * pnorm(-abs(z))
+  pct <- if (beta1 != 0) (beta2 - beta1) / beta1 * 100 else NA_real_
+  list(z = z, p = p, pct_change = pct)
+}
+
+apoe_attenuation_results <- data.frame()
+if ("CSF_control" %in% names(all_cohorts)) {
+  df_ctrl <- all_cohorts[["CSF_control"]]
+  if (all(c("apoe_e4", "fibrinogen", "age", "sex") %in% colnames(df_ctrl))) {
+    available_markers <- intersect(names(NEURO_MARKERS), colnames(df_ctrl))
+    
+    for (marker in available_markers) {
+      df_clean <- df_ctrl %>% 
+        select(all_of(c(marker, "fibrinogen", "apoe_e4", "age", "sex"))) %>% 
+        drop_na()
+      
+      if (nrow(df_clean) < 30 || length(unique(df_clean$apoe_e4)) < 2 || length(unique(df_clean$sex)) < 2) next
+      
+      tryCatch({
+        # Standardize for comparability
+        df_clean$fib_z <- scale(df_clean$fibrinogen)[, 1]
+        df_clean$marker_z <- scale(df_clean[[marker]])[, 1]
+        
+        # Base model: Fibrinogen → Marker (age + sex)
+        model_base <- lm(marker_z ~ fib_z + age + sex, data = df_clean)
+        base_coef <- tidy(model_base) %>% filter(term == "fib_z")
+        
+        # Adjusted model: Fibrinogen → Marker (age + sex + APOE e4)
+        model_adj <- lm(marker_z ~ fib_z + age + sex + apoe_e4, data = df_clean)
+        adj_coef <- tidy(model_adj) %>% filter(term == "fib_z")
+        
+        # Clogg test
+        clogg <- clogg_test(base_coef$estimate, base_coef$std.error, adj_coef$estimate, adj_coef$std.error)
+        
+        apoe_attenuation_results <- bind_rows(apoe_attenuation_results, data.frame(
+          Marker = NEURO_MARKERS[marker],
+          n = nrow(df_clean),
+          beta_base = base_coef$estimate,
+          se_base = base_coef$std.error,
+          p_base = base_coef$p.value,
+          beta_adj = adj_coef$estimate,
+          se_adj = adj_coef$std.error,
+          p_adj = adj_coef$p.value,
+          pct_change = clogg$pct_change,
+          clogg_z = clogg$z,
+          clogg_p = clogg$p
+        ))
+      }, error = function(e) NULL)
+    }
+    
+    # Also test Neuro_PC1
+    df_ctrl$neuro_pc1 <- compute_neuro_pc1(df_ctrl)
+    df_pc1 <- df_ctrl %>% select(neuro_pc1, fibrinogen, apoe_e4, age, sex) %>% drop_na()
+    if (nrow(df_pc1) >= 30 && length(unique(df_pc1$apoe_e4)) >= 2) {
+      tryCatch({
+        df_pc1$fib_z <- scale(df_pc1$fibrinogen)[, 1]
+        df_pc1$pc1_z <- scale(df_pc1$neuro_pc1)[, 1]
+        
+        model_base <- lm(pc1_z ~ fib_z + age + sex, data = df_pc1)
+        base_coef <- tidy(model_base) %>% filter(term == "fib_z")
+        
+        model_adj <- lm(pc1_z ~ fib_z + age + sex + apoe_e4, data = df_pc1)
+        adj_coef <- tidy(model_adj) %>% filter(term == "fib_z")
+        
+        clogg <- clogg_test(base_coef$estimate, base_coef$std.error, adj_coef$estimate, adj_coef$std.error)
+        
+        apoe_attenuation_results <- bind_rows(apoe_attenuation_results, data.frame(
+          Marker = "Neuro_PC1",
+          n = nrow(df_pc1),
+          beta_base = base_coef$estimate,
+          se_base = base_coef$std.error,
+          p_base = base_coef$p.value,
+          beta_adj = adj_coef$estimate,
+          se_adj = adj_coef$std.error,
+          p_adj = adj_coef$p.value,
+          pct_change = clogg$pct_change,
+          clogg_z = clogg$z,
+          clogg_p = clogg$p
+        ))
+      }, error = function(e) NULL)
+    }
+  }
+}
+
+if (nrow(apoe_attenuation_results) > 0) {
+  apoe_attenuation_results <- apoe_attenuation_results %>%
+    mutate(attenuated = ifelse(clogg_p < 0.05, "Yes", "No"))
+}
+```
+
+```{r table-apoe-attenuation, results='asis'}
+if (nrow(apoe_attenuation_results) > 0) {
+  cat("### Interpretation\n")
+  cat("- **β_base**: Fibrinogen coefficient without APOE adjustment\n")
+  cat("- **β_adj**: Fibrinogen coefficient with APOE e4 adjustment\n")
+  cat("- **Clogg p ≥ 0.05**: Coefficient NOT attenuated by APOE adjustment\n\n")
+  
+  tbl <- apoe_attenuation_results %>%
+    mutate(beta_base = round(beta_base, 3), beta_adj = round(beta_adj, 3), pct_change = round(pct_change, 1),
+           p_base = formatC(p_base, format = "e", digits = 2), p_adj = formatC(p_adj, format = "e", digits = 2),
+           clogg_p = formatC(clogg_p, format = "e", digits = 2)) %>%
+    select(Marker, n, beta_base, p_base, beta_adj, p_adj, pct_change, clogg_p, attenuated) %>%
+    rename(`β_base` = beta_base, `p_base` = p_base, `β_adj` = beta_adj, `p_adj` = p_adj,
+           `% Δ` = pct_change, `Clogg p` = clogg_p, `Attenuated?` = attenuated) %>%
+    kable(caption = paste0("Table ", next_tab(), ": APOE e4 Attenuation Test (Supplementary Table ", SUPP_TABLE_APOE_ATTENUATION, ")")) %>%
+    kable_styling(full_width = FALSE)
+  print(tbl)
+  
+  write_csv(apoe_attenuation_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_5b_APOE_Attenuation.csv")))
+  
+  # Export to manuscript-ready location (Supplementary Table 18)
+  if (CONTROL_TYPE == "strict") {
+    supp_table_18 <- apoe_attenuation_results %>%
+      select(Marker, n, beta_base, p_base, beta_adj, p_adj, pct_change, clogg_p, attenuated) %>%
+      rename(`Beta (base)` = beta_base, `p (base)` = p_base, `Beta (+APOE)` = beta_adj, 
+             `p (+APOE)` = p_adj, `% Change` = pct_change, `Clogg p` = clogg_p, Attenuated = attenuated)
+    write_csv(supp_table_18, file.path(MANUSCRIPT_TABLES_SUPP,
+              paste0("Supplementary Table ", SUPP_TABLE_APOE_ATTENUATION, " - APOE e4 Attenuation Test.csv")))
+  }
+  
+  # Summary
+  n_attenuated <- sum(apoe_attenuation_results$attenuated == "Yes", na.rm = TRUE)
+  cat("\n**Summary**: ", n_attenuated, " of ", nrow(apoe_attenuation_results), 
+      " associations were significantly attenuated by APOE e4 adjustment.\n")
+}
+```
+
+## 5.3 APOE e4 × Fibrinogen Interaction (Supplementary Table 19)
+
+Test whether APOE e4 carrier status modifies the fibrinogen → neurodegeneration relationship.
+
+```{r apoe-interaction}
+apoe_interaction_results <- data.frame()
+if ("CSF_control" %in% names(all_cohorts)) {
+  df_ctrl <- all_cohorts[["CSF_control"]]
+  if (all(c("apoe_e4", "fibrinogen", "age", "sex") %in% colnames(df_ctrl))) {
+    available_markers <- intersect(names(NEURO_MARKERS), colnames(df_ctrl))
+    
+    for (marker in available_markers) {
+      df_clean <- df_ctrl %>% 
+        select(all_of(c(marker, "fibrinogen", "apoe_e4", "age", "sex"))) %>% 
+        drop_na()
+      
+      if (nrow(df_clean) < 30 || length(unique(df_clean$apoe_e4)) < 2 || length(unique(df_clean$sex)) < 2) next
+      
+      tryCatch({
+        # Standardize
+        df_clean$fib_z <- scale(df_clean$fibrinogen)[, 1]
+        df_clean$marker_z <- scale(df_clean[[marker]])[, 1]
+        
+        # Interaction model: Fibrinogen × APOE e4 → Marker
+        model <- lm(marker_z ~ fib_z * apoe_e4 + age + sex, data = df_clean)
+        model_tidy <- tidy(model)
+        
+        # Get main effect and interaction
+        fib_row <- model_tidy %>% filter(term == "fib_z")
+        int_row <- model_tidy %>% filter(grepl("fib_z:apoe_e4|apoe_e4:fib_z", term))
+        
+        if (nrow(int_row) > 0) {
+          # Count by APOE status
+          n_e4_neg <- sum(df_clean$apoe_e4 == 0)
+          n_e4_pos <- sum(df_clean$apoe_e4 == 1)
+          
+          apoe_interaction_results <- bind_rows(apoe_interaction_results, data.frame(
+            Marker = NEURO_MARKERS[marker],
+            n = nrow(df_clean),
+            n_e4_neg = n_e4_neg,
+            n_e4_pos = n_e4_pos,
+            beta_fib = fib_row$estimate,
+            p_fib = fib_row$p.value,
+            beta_int = int_row$estimate,
+            se_int = int_row$std.error,
+            p_int = int_row$p.value
+          ))
+        }
+      }, error = function(e) NULL)
+    }
+    
+    # Also test Neuro_PC1
+    df_ctrl$neuro_pc1 <- compute_neuro_pc1(df_ctrl)
+    df_pc1 <- df_ctrl %>% select(neuro_pc1, fibrinogen, apoe_e4, age, sex) %>% drop_na()
+    if (nrow(df_pc1) >= 30 && length(unique(df_pc1$apoe_e4)) >= 2) {
+      tryCatch({
+        df_pc1$fib_z <- scale(df_pc1$fibrinogen)[, 1]
+        df_pc1$pc1_z <- scale(df_pc1$neuro_pc1)[, 1]
+        
+        model <- lm(pc1_z ~ fib_z * apoe_e4 + age + sex, data = df_pc1)
+        model_tidy <- tidy(model)
+        
+        fib_row <- model_tidy %>% filter(term == "fib_z")
+        int_row <- model_tidy %>% filter(grepl("fib_z:apoe_e4|apoe_e4:fib_z", term))
+        
+        if (nrow(int_row) > 0) {
+          n_e4_neg <- sum(df_pc1$apoe_e4 == 0)
+          n_e4_pos <- sum(df_pc1$apoe_e4 == 1)
+          
+          apoe_interaction_results <- bind_rows(apoe_interaction_results, data.frame(
+            Marker = "Neuro_PC1",
+            n = nrow(df_pc1),
+            n_e4_neg = n_e4_neg,
+            n_e4_pos = n_e4_pos,
+            beta_fib = fib_row$estimate,
+            p_fib = fib_row$p.value,
+            beta_int = int_row$estimate,
+            se_int = int_row$std.error,
+            p_int = int_row$p.value
+          ))
+        }
+      }, error = function(e) NULL)
+    }
+  }
+}
+
+if (nrow(apoe_interaction_results) > 0) {
+  apoe_interaction_results <- apoe_interaction_results %>%
+    mutate(p_fdr = p.adjust(p_int, method = "BH"),
+           interaction_sig = ifelse(p_fdr < 0.05, "Yes", "No"))
+}
+```
+
+```{r table-apoe-interaction, results='asis'}
+if (nrow(apoe_interaction_results) > 0) {
+  cat("### Interpretation\n")
+  cat("- **β_int**: Interaction coefficient (how much APOE e4 modifies the fibrinogen effect)\n")
+  cat("- **FDR q ≥ 0.05**: No significant interaction (APOE e4 does not modify fibrinogen effect)\n\n")
+  
+  sig_rows <- which(apoe_interaction_results$p_fdr < 0.05)
+  
+  tbl <- apoe_interaction_results %>%
+    mutate(beta_fib = round(beta_fib, 3), beta_int = round(beta_int, 3), se_int = round(se_int, 3),
+           p_fib = formatC(p_fib, format = "e", digits = 2), p_int = formatC(p_int, format = "e", digits = 2),
+           p_fdr = formatC(p_fdr, format = "e", digits = 2)) %>%
+    select(Marker, n, n_e4_neg, n_e4_pos, beta_fib, p_fib, beta_int, se_int, p_int, p_fdr, interaction_sig) %>%
+    rename(`β_fib` = beta_fib, `p_fib` = p_fib, `β_int` = beta_int, SE = se_int, 
+           `p_int` = p_int, `FDR q` = p_fdr, `e4-` = n_e4_neg, `e4+` = n_e4_pos, `Interaction?` = interaction_sig) %>%
+    kable(caption = paste0("Table ", next_tab(), ": APOE e4 × Fibrinogen Interaction (Supplementary Table ", SUPP_TABLE_APOE_INTERACTION, ")")) %>%
+    kable_styling(full_width = FALSE)
+  
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  
+  write_csv(apoe_interaction_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_5c_APOE_Interaction.csv")))
+  
+  # Export to manuscript-ready location (Supplementary Table 19)
+  if (CONTROL_TYPE == "strict") {
+    supp_table_19 <- apoe_interaction_results %>%
+      select(Marker, n, n_e4_neg, n_e4_pos, beta_fib, p_fib, beta_int, se_int, p_int, p_fdr, interaction_sig) %>%
+      rename(`N (e4-)` = n_e4_neg, `N (e4+)` = n_e4_pos, `Beta (Fib)` = beta_fib, `p (Fib)` = p_fib,
+             `Beta (Fib×e4)` = beta_int, SE = se_int, `p (interaction)` = p_int, `FDR q` = p_fdr, 
+             `Significant Interaction` = interaction_sig)
+    write_csv(supp_table_19, file.path(MANUSCRIPT_TABLES_SUPP,
+              paste0("Supplementary Table ", SUPP_TABLE_APOE_INTERACTION, " - APOE e4 Fibrinogen Interaction.csv")))
+  }
+  
+  # Summary
+  n_sig_int <- sum(apoe_interaction_results$interaction_sig == "Yes", na.rm = TRUE)
+  cat("\n**Summary**: ", n_sig_int, " of ", nrow(apoe_interaction_results), 
+      " markers showed significant APOE e4 × Fibrinogen interaction (FDR < 0.05).\n")
+}
+```
+
+---
+
+# 6. Longitudinal PD (Script 06: 7.2-7.3)
+
+In PD, baseline fibrinogen predicts SHANK3 trajectory. STMN1 (tau-related) shows no association - consistent with lack of tau accumulation in PD.
+
+```{r longitudinal-analysis}
+library(lmerTest)  # Provides p-values for lmer via Satterthwaite approximation
+long_pd_path <- file.path(DATA_DIR, "longitudinal_csf/pd")
+long_meta_file <- file.path(long_pd_path, "longitudinal_csf_pd_meta.csv")
+long_expr_file <- file.path(long_pd_path, "longitudinal_csf_pd_expr.csv")
+lme_results <- data.frame()
+if (file.exists(long_meta_file) && file.exists(long_expr_file)) {
+  long_meta <- fread(long_meta_file); all_markers <- c(FIBRINOGEN, names(NEURO_MARKERS))
+  expr_cols <- fread(long_expr_file, nrows = 0)
+  cols_to_read <- c("sample_id", intersect(all_markers, colnames(expr_cols)))
+  long_expr <- fread(long_expr_file, select = cols_to_read)
+  long_pd_data <- long_meta %>% left_join(long_expr, by = "sample_id") %>%
+    mutate(age = as.numeric(age_at_visit), sex = factor(sex, levels = c(1, 2), labels = c("Male", "Female")),
+           visit = as.numeric(visit), fibrinogen = as.numeric(.data[[FIBRINOGEN]])) %>%
+    filter(!is.na(patient_id), !is.na(visit))
+  n_pd_patients <- length(unique(long_pd_data$patient_id))
+  if (n_pd_patients >= 20) {
+    baseline_data <- long_pd_data %>% filter(visit == 1) %>% 
+      select(patient_id, fibrinogen_baseline = fibrinogen, age_baseline = age, sex_baseline = sex) %>% distinct()
+    long_pd_merged <- long_pd_data %>% left_join(baseline_data, by = "patient_id") %>% 
+      filter(!is.na(fibrinogen_baseline)) %>% group_by(patient_id) %>% mutate(time = visit - min(visit)) %>% ungroup()
+    for (marker in intersect(names(NEURO_MARKERS), colnames(long_pd_merged))) {
+      df_marker <- long_pd_merged %>% select(patient_id, time, all_of(marker), fibrinogen_baseline, age_baseline, sex_baseline) %>% drop_na()
+      names(df_marker)[names(df_marker) == marker] <- "outcome"
+      n_multi <- df_marker %>% group_by(patient_id) %>% summarise(n = n(), .groups = "drop") %>% filter(n > 1) %>% nrow()
+      if (n_multi < 10 || length(unique(df_marker$sex_baseline)) < 2) next
+      tryCatch({
+        # Fibrinogen is already log2-transformed from cohort creation
+        model <- lmerTest::lmer(outcome ~ fibrinogen_baseline * time + age_baseline + sex_baseline + (1|patient_id), data = df_marker)
+        coefs <- summary(model)$coefficients
+        if ("fibrinogen_baseline:time" %in% rownames(coefs)) {
+          int_row <- coefs["fibrinogen_baseline:time",]
+          # lmerTest provides "Pr(>|t|)" column with Satterthwaite p-values
+          p_val <- if ("Pr(>|t|)" %in% names(int_row)) int_row["Pr(>|t|)"] else 2 * pt(-abs(int_row["t value"]), df = int_row["df"])
+          lme_results <- bind_rows(lme_results, data.frame(Marker = NEURO_MARKERS[marker], n_patients = length(unique(df_marker$patient_id)),
+                     n_obs = nrow(df_marker), beta = int_row["Estimate"], se = int_row["Std. Error"], t_value = int_row["t value"], p_value = p_val))
+        }
+      }, error = function(e) NULL)
+    }
+    if (nrow(lme_results) > 0) lme_results <- lme_results %>% mutate(p_fdr = p.adjust(p_value, method = "BH"))
+  }
+}
+```
+
+```{r table-longitudinal, results='asis'}
+if (nrow(lme_results) > 0) {
+  sig_rows <- which(lme_results$p_fdr < 0.05)
+  tbl <- lme_results %>% mutate(Direction = ifelse(beta > 0, "Higher Fib → faster increase", "Higher Fib → slower increase"),
+    beta = round(beta, 4), se = round(se, 4), p_value = formatC(p_value, format = "e", digits = 2),
+    p_fdr = formatC(p_fdr, format = "e", digits = 2)) %>%
+    select(Marker, n_patients, n_obs, beta, se, Direction, p_value, p_fdr) %>%
+    rename(`β (Fib×Time)` = beta, SE = se, Patients = n_patients, Obs = n_obs, `p-value` = p_value, `FDR q` = p_fdr) %>%
+    kable(caption = paste0("Table ", next_tab(), ": Mixed Effects - Baseline Fibrinogen × Time")) %>% kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  write_csv(lme_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_6_Longitudinal.csv")))
+} else { cat("Insufficient longitudinal PD data for mixed effects analysis.\n") }
+```
+
+## 6.1 SHANK3 Trajectories by Baseline Fibrinogen Quartile
+
+```{r figure-longitudinal-shank3, fig.width=12, fig.height=5}
+if (exists("long_pd_merged") && !is.null(long_pd_merged) && "seq_13242_134" %in% colnames(long_pd_merged)) {
+  # Create fibrinogen quartiles at baseline
+  baseline_fib <- long_pd_merged %>% 
+    filter(time == 0) %>% 
+    select(patient_id, fibrinogen_baseline) %>% 
+    distinct() %>%
+    mutate(fib_quartile = cut(fibrinogen_baseline, 
+                              breaks = quantile(fibrinogen_baseline, probs = c(0, 0.25, 0.5, 0.75, 1), na.rm = TRUE),
+                              labels = c("Q1 (Low)", "Q2", "Q3", "Q4 (High)"),
+                              include.lowest = TRUE))
+  
+  plot_long <- long_pd_merged %>%
+    left_join(baseline_fib %>% select(patient_id, fib_quartile), by = "patient_id") %>%
+    filter(!is.na(fib_quartile), !is.na(seq_13242_134)) %>%
+    mutate(SHANK3 = seq_13242_134)
+  
+  if (nrow(plot_long) > 20) {
+    # Calculate mean per quartile per visit
+    summary_data <- plot_long %>%
+      group_by(fib_quartile, time) %>%
+      summarise(mean_shank3 = mean(SHANK3, na.rm = TRUE), n = n(), .groups = "drop")
+    
+    # Calculate slopes for each quartile
+    slope_data <- summary_data %>%
+      group_by(fib_quartile) %>%
+      summarise(slope = coef(lm(mean_shank3 ~ time))[2], .groups = "drop") %>%
+      mutate(slope_label = paste0(ifelse(slope > 0, "+", ""), round(slope, 3)))
+    
+    # Statistical test: Q4 vs Q1 slope comparison using mixed-effects model with quartile interaction
+    # This formally tests whether the highest quartile has a significantly different slope than the lowest
+    quartile_test_results <- NULL
+    tryCatch({
+      # Filter to Q1 and Q4 only for direct comparison
+      plot_long_q1q4 <- plot_long %>% filter(fib_quartile %in% c("Q1 (Low)", "Q4 (High)")) %>%
+        mutate(fib_quartile = factor(fib_quartile, levels = c("Q1 (Low)", "Q4 (High)")))
+      
+      if (nrow(plot_long_q1q4) >= 20 && length(unique(plot_long_q1q4$patient_id)) >= 10) {
+        # Mixed-effects model: SHANK3 ~ quartile * time + (1|patient_id)
+        # The interaction term tests if Q4 slope differs from Q1 slope
+        model_q1q4 <- lmerTest::lmer(SHANK3 ~ fib_quartile * time + (1|patient_id), data = plot_long_q1q4)
+        coefs <- summary(model_q1q4)$coefficients
+        
+        if ("fib_quartileQ4 (High):time" %in% rownames(coefs)) {
+          int_row <- coefs["fib_quartileQ4 (High):time", ]
+          p_val <- if ("Pr(>|t|)" %in% names(int_row)) int_row["Pr(>|t|)"] else 2 * pt(-abs(int_row["t value"]), df = int_row["df"])
+          
+          # Get individual quartile slopes from the model
+          q1_slope <- coefs["time", "Estimate"]
+          q4_slope <- q1_slope + int_row["Estimate"]
+          slope_diff <- int_row["Estimate"]
+          
+          quartile_test_results <- data.frame(
+            Q1_slope = round(q1_slope, 4),
+            Q4_slope = round(q4_slope, 4),
+            slope_difference = round(slope_diff, 4),
+            SE = round(int_row["Std. Error"], 4),
+            t_value = round(int_row["t value"], 3),
+            p_value = p_val,
+            n_Q1 = sum(plot_long_q1q4$fib_quartile == "Q1 (Low)"),
+            n_Q4 = sum(plot_long_q1q4$fib_quartile == "Q4 (High)"),
+            n_patients_Q1 = length(unique(plot_long_q1q4$patient_id[plot_long_q1q4$fib_quartile == "Q1 (Low)"])),
+            n_patients_Q4 = length(unique(plot_long_q1q4$patient_id[plot_long_q1q4$fib_quartile == "Q4 (High)"]))
+          )
+          
+          cat("\n**Q4 vs Q1 Slope Comparison (Mixed-Effects Model)**\n")
+          cat("- Q1 (Low Fibrinogen) slope: ", round(q1_slope, 4), "\n")
+          cat("- Q4 (High Fibrinogen) slope: ", round(q4_slope, 4), "\n")
+          cat("- Slope difference (Q4 - Q1): ", round(slope_diff, 4), " (SE = ", round(int_row["Std. Error"], 4), ")\n")
+          cat("- t = ", round(int_row["t value"], 3), ", p = ", formatC(p_val, format = "e", digits = 2), "\n")
+          cat("- Interpretation: ", ifelse(p_val < 0.05, "Significant difference", "No significant difference"), 
+              " in SHANK3 trajectory between highest and lowest fibrinogen quartiles.\n\n")
+        }
+      }
+    }, error = function(e) { cat("Quartile comparison test failed: ", e$message, "\n") })
+    
+    # Extended Data Figure 9G: Trajectory lines
+    p1 <- ggplot(summary_data, aes(x = time, y = mean_shank3, color = fib_quartile, group = fib_quartile)) +
+      geom_line(linewidth = 1.5) +
+      geom_point(size = 4) +
+      scale_color_manual(values = c("Q1 (Low)" = "#5DADE2", "Q2" = "#85C1E9", "Q3" = "#F9E79F", "Q4 (High)" = "#F4D03F")) +
+      labs(x = "Time (visits from baseline)", y = expression(log[2](SHANK3~RFU)), color = "Baseline Fibrinogen",
+           title = "SHANK3 Trajectories by Baseline Fibrinogen Quartile") +
+      theme_minimal(base_size = 12) + theme(legend.position = "top")
+    
+    # Figure 6E: Bar chart of slopes (rate bar plot only)
+    p2 <- ggplot(slope_data, aes(x = fib_quartile, y = slope, fill = fib_quartile)) +
+      geom_col(width = 0.7) +
+      geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+      geom_text(aes(label = slope_label), vjust = ifelse(slope_data$slope > 0, -0.5, 1.5), size = 4) +
+      scale_fill_manual(values = c("Q1 (Low)" = "#5DADE2", "Q2" = "#85C1E9", "Q3" = "#F9E79F", "Q4 (High)" = "#F4D03F")) +
+      labs(x = "Baseline Fibrinogen Quartile", y = "SHANK3 Slope (per visit)",
+           title = "Rate of SHANK3 Change by Fibrinogen Quartile") +
+      theme_minimal(base_size = 12) + theme(legend.position = "none")
+    
+    # Save Figure 6E: Rate bar plot only
+    print(p2)
+    ggsave(file.path(MANUSCRIPT_FIGURES_MAIN, "Figure 6 - E - GNPC SHANK3 Rate By Quartile.png"), p2, width = 7, height = 5, dpi = 600)
+    ggsave(file.path(MANUSCRIPT_FIGURES_MAIN, "Figure 6 - E - GNPC SHANK3 Rate By Quartile.svg"), p2, width = 7, height = 5)
+    
+    # Save Extended Data Figure 9G: Trajectories
+    print(p1)
+    ggsave(file.path(MANUSCRIPT_FIGURES_EXT, "Extended Data Figure 9 - G - GNPC SHANK3 Trajectories.png"), p1, width = 8, height = 5, dpi = 600)
+    ggsave(file.path(MANUSCRIPT_FIGURES_EXT, "Extended Data Figure 9 - G - GNPC SHANK3 Trajectories.svg"), p1, width = 8, height = 5)
+    
+    # Save slope data as table (include quartile comparison test if available)
+    if (!is.null(quartile_test_results)) {
+      # Add Q4 vs Q1 comparison to slope data
+      slope_data_export <- slope_data %>%
+        mutate(Q4_vs_Q1_test = ifelse(fib_quartile %in% c("Q1 (Low)", "Q4 (High)"), 
+                                       paste0("p = ", formatC(quartile_test_results$p_value, format = "e", digits = 2)), 
+                                       NA_character_))
+      write_csv(slope_data_export, file.path(MANUSCRIPT_TABLES_SUPP, "Supplementary Table 35 - GNPC SHANK3 Slopes.csv"))
+      
+      # Also save detailed quartile comparison results
+      write_csv(quartile_test_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_6b_Q4vsQ1_Comparison.csv")))
+    } else {
+      write_csv(slope_data, file.path(MANUSCRIPT_TABLES_SUPP, "Supplementary Table 35 - GNPC SHANK3 Slopes.csv"))
+    }
+  }
+} else { cat("Longitudinal SHANK3 data not available for quartile visualization.\n") }
+```
+
+---
+
+# 7. Mass Spec Replication (Script 06: 11.1-11.3)
+
+```{r massspec-analysis}
+# Mass spec data uses UniProt IDs: p02671 (FGA), p02675 (FGB), p02679 (FGG), q92686 (NRGN)
+ms_data_file <- file.path(RAW_DATA_DIR, "MassSpecV1_anonymized.csv")
+clinical_file <- file.path(RAW_DATA_DIR, "ClinicalV1_anonymized.csv")
+ms_results <- data.frame(); ms_clinical <- NULL
+if (file.exists(ms_data_file) && file.exists(clinical_file)) {
+  tryCatch({
+    ms_data <- fread(ms_data_file); clinical <- fread(clinical_file)
+    colnames(ms_data) <- tolower(colnames(ms_data))
+    protein_cols <- setdiff(colnames(ms_data), c("sample_id", "contributor_code", "tmtbatch"))
+    # Replace -1 with NA and log2 transform
+    for (col in protein_cols) { ms_data[[col]] <- ifelse(ms_data[[col]] <= 0, NA, log2(ms_data[[col]])) }
+    # Create composite fibrinogen (mean of 3 chains)
+    ms_data$fibrinogen_composite <- rowMeans(ms_data[, c("p02671", "p02675", "p02679"), with = FALSE], na.rm = TRUE)
+    ms_data$neurogranin <- ms_data$q92686
+    
+    # Mass spec diagnosis assignment:
+    # - 954/983 (97%) mass spec samples overlap with Plasma SomaScan cohort
+    # - Always use Diagnosis_Loose for mass spec to ensure Controls are included
+    #   (Diagnosis_Strict requires recruited_control=2, which excludes most plasma controls)
+    # - For 29 samples without Plasma match: use disease flags + MMSE cognitive normal (all have MMSE)
+    plasma_all_file <- file.path(DATA_DIR, "first_encounter_plasma/all/first_encounter_plasma_all_meta.csv")
+    plasma_diagnosis <- NULL
+    if (file.exists(plasma_all_file)) {
+      plasma_meta <- fread(plasma_all_file)
+      plasma_diagnosis <- plasma_meta %>% 
+        select(sample_id, plasma_diag = Diagnosis_Loose) %>%  # Always use loose for mass spec
+        distinct(sample_id, .keep_all = TRUE)
+    }
+    
+    ms_clinical <- merge(ms_data, clinical, by = "sample_id", all.x = TRUE) %>%
+      mutate(age = as.numeric(age_at_visit), sex = factor(sex, levels = c(1, 2), labels = c("Male", "Female"))) %>%
+      filter(age >= 37)  # Apply same age cutoff as other cohorts
+    
+    # Join with Plasma SomaScan diagnosis
+    if (!is.null(plasma_diagnosis)) {
+      ms_clinical <- ms_clinical %>% left_join(plasma_diagnosis, by = "sample_id")
+    } else {
+      ms_clinical$plasma_diag <- NA_character_
+    }
+    
+    # Use Plasma diagnosis if available, otherwise fall back to disease flags + MMSE
+    MMSE_CUTOFF <- 24
+    ms_clinical <- ms_clinical %>%
+      mutate(
+        cog_normal = cognitive_test_score >= MMSE_CUTOFF,
+        diagnosis = case_when(
+          !is.na(plasma_diag) ~ plasma_diag,  # Use Plasma SomaScan diagnosis (loose)
+          # Fallback for samples without Plasma match (uses disease flags + MMSE)
+          ad == 1 ~ "AD",
+          pd == 1 ~ "PD",
+          ftd == 1 ~ "FTD",
+          mci_sci == 1 ~ "MCI",
+          cog_normal == TRUE ~ "Control",  # Loose control definition for fallback
+          TRUE ~ "Other")) %>%
+      filter(!is.na(age), !is.na(sex), !is.na(fibrinogen_composite), !is.na(neurogranin))
+    # Run analysis on Controls only (strict controls - no AD, no disease)
+    ms_results <- map_dfr(c("Control"), function(dx) {
+      df_sub <- if (dx == "All") ms_clinical else ms_clinical %>% filter(diagnosis == dx)
+      if (nrow(df_sub) < 30 || length(unique(df_sub$sex)) < 2) return(NULL)
+      df_sub$fib_z <- scale(df_sub$fibrinogen_composite)[, 1]
+      df_sub$nrgn_z <- scale(df_sub$neurogranin)[, 1]
+      tryCatch({
+        model <- lm(nrgn_z ~ fib_z + age + sex, data = df_sub)
+        tidy(model, conf.int = TRUE) %>% filter(term == "fib_z") %>% mutate(n = nrow(df_sub), Diagnosis = dx)
+      }, error = function(e) NULL)
+    })
+    if (nrow(ms_results) > 0) ms_results <- ms_results %>% mutate(p_fdr = p.adjust(p.value, method = "BH"))
+  }, error = function(e) NULL)
+}
+```
+
+```{r table-massspec, results='asis'}
+if (nrow(ms_results) > 0) {
+  sig_rows <- which(ms_results$p_fdr < 0.05)
+  tbl <- ms_results %>% select(Diagnosis, n, estimate, std.error, conf.low, conf.high, p.value, p_fdr) %>%
+    mutate(estimate = round(estimate, 3), std.error = round(std.error, 3),
+           CI = paste0("[", round(conf.low, 3), ", ", round(conf.high, 3), "]"),
+           p.value = formatC(p.value, format = "e", digits = 2), p_fdr = formatC(p_fdr, format = "e", digits = 2)) %>%
+    select(Diagnosis, n, estimate, std.error, CI, p.value, p_fdr) %>%
+    rename(`β_std` = estimate, SE = std.error, `95% CI` = CI, `p-value` = p.value, `FDR q` = p_fdr) %>%
+    kable(caption = paste0("Table ", next_tab(), ": Mass Spec Replication (Stratified by Diagnosis)")) %>% kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  write_csv(ms_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_7_MassSpec.csv")))
+  
+  # Export to manuscript-ready location (Supplementary Table 16)
+  if (CONTROL_TYPE == "strict") {
+    supp_table_16 <- ms_results %>%
+      select(Diagnosis, n, estimate, std.error, conf.low, conf.high, p.value, p_fdr) %>%
+      mutate(CI = paste0("[", round(conf.low, 3), ", ", round(conf.high, 3), "]")) %>%
+      select(Diagnosis, n, estimate, std.error, CI, p.value, p_fdr) %>%
+      rename(`Beta (std)` = estimate, SE = std.error, `95% CI` = CI, `p-value` = p.value, `FDR q` = p_fdr)
+    write_csv(supp_table_16, file.path(MANUSCRIPT_TABLES_SUPP,
+              paste0("Supplementary Table ", SUPP_TABLE_MASSSPEC, " - Mass Spec Fibrinogen Neurogranin.csv")))
+  }
+} else { cat("Mass spectrometry data not available or insufficient samples.\n") }
+```
+
+```{r figure-massspec-scatter, fig.width=10, fig.height=6}
+if (!is.null(ms_clinical) && nrow(ms_clinical) >= 30) {
+  ms_clinical$fib_z <- scale(ms_clinical$fibrinogen_composite)[, 1]
+  ms_clinical$nrgn_z <- scale(ms_clinical$neurogranin)[, 1]
+  
+  # Create a cleaner scatter plot for manuscript (Controls only for Extended Data Figure)
+  ms_ctrl <- ms_clinical %>%
+    filter(diagnosis == "Control", !is.na(age), !is.na(sex), !is.na(fibrinogen_composite), !is.na(neurogranin))
+  # z-score within the plotted controls, as in the table model (massspec-analysis), so panel beta = table beta
+  ms_ctrl$fib_z <- scale(ms_ctrl$fibrinogen_composite)[, 1]
+  ms_ctrl$nrgn_z <- scale(ms_ctrl$neurogranin)[, 1]
+  if (nrow(ms_ctrl) >= 30) {
+    # Get model stats for Controls
+    model_ctrl <- lm(nrgn_z ~ fib_z + age + sex, data = ms_ctrl)
+    beta_ctrl <- round(coef(model_ctrl)["fib_z"], 3)
+    p_ctrl <- summary(model_ctrl)$coefficients["fib_z", "Pr(>|t|)"]
+    
+    # Format stats annotation to match Python panels: β = X.XXX (p = Y.YYe-Z)
+    p_parts <- strsplit(formatC(p_ctrl, format = "e", digits = 2), "e")[[1]]
+    p_exp <- chartr("-0123456789", "\u207b\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079", as.character(as.integer(p_parts[2])))
+    stats_label <- paste0("\u03b2 = ", sprintf("%.3f", beta_ctrl), ", P = ", p_parts[1], " \u00d7 10", p_exp, " (N = ", nrow(ms_ctrl), ")")
+    
+    # Standard manuscript panel size (matches Python font_config.PANEL_SIZE)
+    PANEL_W <- 2.233  # inches (160.8 pt)
+    PANEL_H <- 1.946  # inches (140.1 pt)
+    
+    p_ms_ctrl <- ggplot(ms_ctrl, aes(x = fib_z, y = nrgn_z)) +
+      geom_point(alpha = 0.6, color = COLOR_PALETTE$Validation, size = 0.5) +
+      geom_smooth(method = "lm", se = TRUE, color = COLOR_PALETTE$Validation, 
+                  fill = COLOR_PALETTE$Validation, alpha = 0.2, linewidth = 0.5) +
+      annotate("text", x = -Inf, y = Inf, label = stats_label, hjust = -0.05, vjust = 1.5,
+               size = 6 / .pt, family = "Helvetica") +
+      labs(x = "Fibrinogen Composite (z-score)", y = "Neurogranin (z-score)",
+           title = "Mass Spec: Fibrinogen \u2192 Neurogranin") +
+      theme_manuscript()
+    
+    # Save to GNPC results
+    ggsave(file.path(FIGURES_DIR, paste0(FILE_PREFIX, "_7_MassSpec_Control_Scatter.png")), p_ms_ctrl, width = PANEL_W, height = PANEL_H, dpi = 600)
+    ggsave(file.path(FIGURES_DIR, paste0(FILE_PREFIX, "_7_MassSpec_Control_Scatter.svg")), p_ms_ctrl, width = PANEL_W, height = PANEL_H, device = svglite::svglite)
+    
+    # Export to manuscript-ready location (Extended Data Figure 6l)
+    if (CONTROL_TYPE == "strict") {
+      ext_fig_name <- paste0("Extended Data Figure ", EXT_DATA_FIG_MASSSPEC, " - ", EXT_DATA_FIG_MASSSPEC_PANEL, " - Mass Spec Replication")
+      ggsave(file.path(MANUSCRIPT_FIGURES_EXT, paste0(ext_fig_name, ".png")), p_ms_ctrl, width = PANEL_W, height = PANEL_H, dpi = 600)
+      ggsave(file.path(MANUSCRIPT_FIGURES_EXT, paste0(ext_fig_name, ".svg")), p_ms_ctrl, width = PANEL_W, height = PANEL_H, device = svglite::svglite)
+    }
+    
+    print(p_ms_ctrl)
+  }
+  
+  # Also save the faceted version for reference
+  p_ms <- ggplot(ms_clinical, aes(x = fib_z, y = nrgn_z, color = diagnosis)) +
+    geom_point(alpha = 0.5) +
+    geom_smooth(method = "lm", se = TRUE) +
+    scale_color_manual(values = COLORS_DIAGNOSIS, name = "Diagnosis") +
+    labs(x = "Fibrinogen Composite (z-score)", y = "Neurogranin (z-score)",
+         title = "Mass Spec: Fibrinogen → Neurogranin by Diagnosis") +
+    facet_wrap(~diagnosis, scales = "free") +
+    theme_minimal(base_size = 11) + theme(legend.position = "none")
+  ggsave(file.path(FIGURES_DIR, paste0(FILE_PREFIX, "_7_MassSpec_Scatter.png")), p_ms, width = 10, height = 6, dpi = 600)
+}
+```
+
+---
+
+# 8. Sex Interaction with Total Protein Adjustment (Clogg Test)
+
+```{r sex-interaction-tp}
+sex_int_results <- NULL
+if ("CSF_control" %in% names(all_cohorts)) {
+  df_ctrl <- all_cohorts[["CSF_control"]]
+  available_markers <- intersect(names(NEURO_MARKERS), colnames(df_ctrl))
+  has_tp <- "total_protein" %in% colnames(df_ctrl)
+  
+  sex_int_results <- map_dfr(available_markers, function(marker) {
+    if (has_tp) {
+      df_clean <- df_ctrl %>% select(fibrinogen, all_of(marker), age, sex, total_protein) %>% drop_na()
+    } else {
+      df_clean <- df_ctrl %>% select(fibrinogen, all_of(marker), age, sex) %>% drop_na()
+    }
+    if (nrow(df_clean) < 50 || length(unique(df_clean$sex)) < 2) return(NULL)
+    names(df_clean)[names(df_clean) == marker] <- "outcome"
+    
+    tryCatch({
+      df_clean$fib_z <- scale(df_clean$fibrinogen)[, 1]
+      df_clean$outcome_z <- scale(df_clean$outcome)[, 1]
+      
+      # Base model: Fib × Sex interaction
+      model_base <- lm(outcome_z ~ fib_z * sex + age, data = df_clean)
+      int_base <- tidy(model_base) %>% filter(grepl("fib_z:sex", term))
+      
+      if (nrow(int_base) == 0) return(NULL)
+      
+      if (has_tp) {
+        # Adjusted model: Fib × Sex + total_protein
+        model_adj <- lm(outcome_z ~ fib_z * sex + age + total_protein, data = df_clean)
+        int_adj <- tidy(model_adj) %>% filter(grepl("fib_z:sex", term))
+        
+        # Clogg test
+        clogg <- clogg_test(int_base$estimate, int_base$std.error, int_adj$estimate, int_adj$std.error)
+        
+        data.frame(
+          Marker = NEURO_MARKERS[marker],
+          n = nrow(df_clean),
+          beta_base = int_base$estimate,
+          se_base = int_base$std.error,
+          p_base = int_base$p.value,
+          beta_adj = int_adj$estimate,
+          se_adj = int_adj$std.error,
+          p_adj = int_adj$p.value,
+          pct_change = clogg$pct_change,
+          clogg_z = clogg$z,
+          clogg_p = clogg$p,
+          stringsAsFactors = FALSE
+        )
+      } else {
+        data.frame(
+          Marker = NEURO_MARKERS[marker],
+          n = nrow(df_clean),
+          beta_base = int_base$estimate,
+          se_base = int_base$std.error,
+          p_base = int_base$p.value,
+          beta_adj = NA, se_adj = NA, p_adj = NA,
+          pct_change = NA, clogg_z = NA, clogg_p = NA,
+          stringsAsFactors = FALSE
+        )
+      }
+    }, error = function(e) NULL)
+  })
+  
+  if (!is.null(sex_int_results) && nrow(sex_int_results) > 0) {
+    sex_int_results <- sex_int_results %>%
+      mutate(p_fdr_base = p.adjust(p_base, method = "BH"),
+             p_fdr_adj = p.adjust(p_adj, method = "BH"),
+             clogg_sig = ifelse(clogg_p < 0.05, "Yes", "No"))
+  }
+}
+```
+
+```{r table-sex-interaction-tp, results='asis'}
+if (!is.null(sex_int_results) && nrow(sex_int_results) > 0) {
+  cat("### Interpretation\n")
+  cat("- **β_base**: Fib×Sex interaction from model with age only\n")
+  cat("- **β_adj**: Fib×Sex interaction from model with age + total_protein\n")
+  cat("- **Clogg p ≥ 0.05**: Interaction NOT significantly changed by adjustment\n\n")
+  
+  sig_rows <- which(sex_int_results$p_fdr_adj < 0.05)
+  tbl <- sex_int_results %>%
+    select(Marker, n, beta_base, p_base, beta_adj, p_adj, pct_change, clogg_p, clogg_sig) %>%
+    mutate(beta_base = round(beta_base, 3), beta_adj = round(beta_adj, 3), pct_change = round(pct_change, 1),
+           p_base = formatC(p_base, format = "e", digits = 2), p_adj = formatC(p_adj, format = "e", digits = 2),
+           clogg_p = formatC(clogg_p, format = "e", digits = 2)) %>%
+    rename(`β_base` = beta_base, `p_base` = p_base, `β_adj` = beta_adj, `p_adj` = p_adj,
+           `% Δ` = pct_change, `Clogg p` = clogg_p, `Changed?` = clogg_sig) %>%
+    kable(caption = paste0("Table ", next_tab(), ": Fibrinogen × Sex Interaction (Total Protein Sensitivity)")) %>%
+    kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  write_csv(sex_int_results, file.path(TABLES_DIR, paste0(FILE_PREFIX, "_8_SexInteraction_TotalProtein.csv")))
+  
+  # Summary
+  n_changed <- sum(sex_int_results$clogg_sig == "Yes", na.rm = TRUE)
+  cat("\n**Summary**: ", n_changed, " of ", nrow(sex_int_results), 
+      " interactions were significantly changed by total protein adjustment.\n")
+} else { cat("No sex interaction data available.\n") }
+```
+
+---
+
+# 9. Summary of Total Protein Sensitivity Analyses
+
+This script performs total protein sensitivity analysis with formal Clogg tests across all applicable sections:
+
+- **Section 2**: Fibrinogen → Neurodegeneration (with Clogg test)
+- **Section 3.2**: CSF/Plasma Ratio → Neurodegeneration (with Clogg test)
+- **Section 4**: Medical History (with Clogg test on log-odds)
+- **Section 5**: APOE Analysis (with Clogg test)
+- **Section 8**: Sex Interaction (with Clogg test)
+
+All Clogg tests compare base model (age + sex) vs adjusted model (age + sex + total_protein).
+A significant Clogg p-value (< 0.05) indicates the coefficient was significantly changed by total protein adjustment.
+
+---
+
+# 10. CDR Analysis (Script 13: 7.1, 8.1)
+
+CDR is an ordinal scale (0=normal, 0.5=questionable, 1=mild, 2=moderate, 3=severe). We compare multiple methods: partial Spearman correlation, ordinal regression (proportional odds), and linear regression with varying covariate adjustments.
+
+## 10.1 Partial Spearman Correlation & Covariate Sensitivity
+
+```{r cdr-helper-functions}
+# Partial Spearman correlation (residualize covariates, then rank-correlate)
+partial_spearman <- function(x, y, covariates_df = NULL) {
+  if (is.null(covariates_df) || ncol(covariates_df) == 0) {
+    test <- cor.test(x, y, method = "spearman", exact = FALSE)
+    return(data.frame(rho = test$estimate, p_value = test$p.value, n = length(x)))
+  }
+  # Residualize x and y on covariates
+  df <- data.frame(x = x, y = y, covariates_df)
+  df <- df[complete.cases(df), ]
+  if (nrow(df) < 30) return(NULL)
+  x_resid <- residuals(lm(x ~ ., data = df[, c("x", names(covariates_df))]))
+  y_resid <- residuals(lm(y ~ ., data = df[, c("y", names(covariates_df))]))
+  test <- cor.test(x_resid, y_resid, method = "spearman", exact = FALSE)
+  data.frame(rho = test$estimate, p_value = test$p.value, n = nrow(df))
+}
+
+# Ordinal regression helper (proportional odds model)
+run_polr <- function(data, outcome_var, predictor, covariates = c("age", "sex")) {
+  df <- data %>% filter(!is.na(.data[[outcome_var]]), !is.na(.data[[predictor]])) %>%
+    mutate(outcome = factor(.data[[outcome_var]]))
+  available_covs <- intersect(covariates, colnames(df))
+  for (cov in available_covs) df <- df %>% filter(!is.na(.data[[cov]]))
+  if (length(unique(df$outcome)) < 2 || nrow(df) < 30) return(NULL)
+  # Standardize continuous predictors
+  df[[predictor]] <- scale(df[[predictor]])[, 1]
+  if ("age" %in% available_covs) df$age <- scale(df$age)[, 1]
+  if ("education" %in% available_covs) df$education <- scale(df$education)[, 1]
+  formula_str <- paste0("outcome ~ ", predictor)
+  if (length(available_covs) > 0) formula_str <- paste0(formula_str, " + ", paste(available_covs, collapse = " + "))
+  tryCatch({
+    model <- polr(as.formula(formula_str), data = df, Hess = TRUE)
+    coef_table <- coef(summary(model))
+    p_values <- pnorm(abs(coef_table[, "t value"]), lower.tail = FALSE) * 2
+    pred_row <- which(rownames(coef_table) == predictor)
+    if (length(pred_row) > 0) {
+      data.frame(N = nrow(df), Estimate = coef_table[pred_row, "Value"], SE = coef_table[pred_row, "Std. Error"],
+                 p_value = p_values[pred_row], OR = exp(coef_table[pred_row, "Value"]),
+                 OR_lower = exp(coef_table[pred_row, "Value"] - 1.96 * coef_table[pred_row, "Std. Error"]),
+                 OR_upper = exp(coef_table[pred_row, "Value"] + 1.96 * coef_table[pred_row, "Std. Error"]))
+    }
+  }, error = function(e) NULL)
+}
+```
+
+```{r cdr-covariate-sensitivity}
+cdr_sensitivity <- data.frame()
+
+if ("CSF_all" %in% names(all_cohorts)) {
+  df_all <- all_cohorts[["CSF_all"]] %>% filter(!is.na(cdr), cdr >= 0, !is.na(fibrinogen))
+  # Add education if available
+  if ("years_of_education" %in% colnames(df_all)) df_all$education <- as.numeric(df_all$years_of_education)
+  # Add amyloid if available (is_biomarker or similar)
+  if ("is_biomarker" %in% colnames(df_all)) df_all$amyloid <- df_all$is_biomarker
+  
+  # Define covariate sets
+  cov_sets <- list(
+    "None" = c(),
+    "Age + Sex" = c("age", "sex"),
+    "Age + Sex + Education" = c("age", "sex", "education"),
+    "Age + Sex + Amyloid" = c("age", "sex", "amyloid"),
+    "Age + Sex + Education + Amyloid" = c("age", "sex", "education", "amyloid")
+  )
+  
+  for (cov_name in names(cov_sets)) {
+    covs <- cov_sets[[cov_name]]
+    available_covs <- intersect(covs, colnames(df_all))
+    
+    # Partial Spearman
+    if (length(available_covs) == 0) {
+      sp_result <- partial_spearman(df_all$fibrinogen, df_all$cdr, NULL)
+    } else {
+      cov_df <- df_all[, available_covs, drop = FALSE]
+      sp_result <- partial_spearman(df_all$fibrinogen, df_all$cdr, cov_df)
+    }
+    if (!is.null(sp_result)) {
+      cdr_sensitivity <- bind_rows(cdr_sensitivity, sp_result %>% 
+        mutate(Covariates = cov_name, Method = "Partial Spearman", Effect = paste0("ρ=", round(rho, 3))))
+    }
+    
+    # Ordinal regression
+    ord_result <- run_polr(df_all, "cdr", "fibrinogen", available_covs)
+    if (!is.null(ord_result)) {
+      cdr_sensitivity <- bind_rows(cdr_sensitivity, ord_result %>% 
+        mutate(Covariates = cov_name, Method = "Ordinal (polr)", 
+               Effect = paste0("OR=", round(OR, 3))))
+    }
+  }
+}
+```
+
+```{r table-cdr-sensitivity, results='asis'}
+if (nrow(cdr_sensitivity) > 0) {
+  sig_rows <- which(cdr_sensitivity$p_value < 0.05)
+  tbl <- cdr_sensitivity %>%
+    mutate(p_fmt = formatC(p_value, format = "e", digits = 2),
+           Sig = case_when(p_value < 0.001 ~ "***", p_value < 0.01 ~ "**", p_value < 0.05 ~ "*", TRUE ~ "")) %>%
+    select(Method, Covariates, N, Effect, p_fmt, Sig) %>%
+    rename(`p-value` = p_fmt) %>%
+    kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → CDR - Covariate Sensitivity Analysis")) %>% 
+    kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  cdr_sensitivity <- cdr_sensitivity %>% mutate(Analysis = "CDR Sensitivity", .before = 1)
+}
+```
+
+## 10.2 Fibrinogen → CDR by Disease Group (Ordinal, adjusted for Age + Sex + Education)
+
+```{r cdr-by-group}
+cdr_by_group <- map_dfr(c("all", "control", "ad", "mci", "pd"), function(sg) {
+  key <- paste0("CSF_", sg)
+  if (!key %in% names(all_cohorts)) return(NULL)
+  df <- all_cohorts[[key]] %>% filter(!is.na(cdr), cdr >= 0, !is.na(age), !is.na(sex), !is.na(fibrinogen))
+  # Add education
+  if ("years_of_education" %in% colnames(df)) df$education <- as.numeric(df$years_of_education)
+  if (nrow(df) < 30 || length(unique(df$sex)) < 2 || length(unique(df$cdr)) < 2) return(NULL)
+  result <- run_polr(df, "cdr", "fibrinogen", c("age", "sex", "education"))
+  if (!is.null(result)) result %>% mutate(Group = str_to_title(sg))
+})
+if (nrow(cdr_by_group) > 0) cdr_by_group <- cdr_by_group %>% mutate(p_fdr = p.adjust(p_value, method = "BH"))
+```
+
+```{r table-cdr-by-group, results='asis'}
+if (nrow(cdr_by_group) > 0) {
+  sig_rows <- which(cdr_by_group$p_fdr < 0.05)
+  tbl <- cdr_by_group %>%
+    mutate(OR_CI = paste0(round(OR, 3), " (", round(OR_lower, 3), "-", round(OR_upper, 3), ")"),
+           p_fmt = formatC(p_value, format = "e", digits = 2), fdr_fmt = formatC(p_fdr, format = "e", digits = 2)) %>%
+    select(Group, N, OR_CI, p_fmt, fdr_fmt) %>%
+    rename(`OR (95% CI)` = OR_CI, `p-value` = p_fmt, `FDR q` = fdr_fmt) %>%
+    kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → CDR by Disease Group (Ordinal)")) %>% kable_styling(full_width = FALSE)
+  if (length(sig_rows) > 0) tbl <- tbl %>% row_spec(sig_rows, background = "#90EE90")
+  print(tbl)
+  cdr_by_group <- cdr_by_group %>% mutate(Analysis = "CDR By Group", .before = 1)
+}
+
+# Combine all Table 34 results into single supplementary table
+# Includes: (1) Diagnosis comparisons, (2) CDR sensitivity, (3) CDR by group, (4) Medical history (stroke, hypertension, etc.)
+supplementary_table_34 <- bind_rows(
+  if (exists("posthoc_results") && nrow(posthoc_results) > 0) posthoc_results else NULL,
+  if (exists("cdr_sensitivity") && nrow(cdr_sensitivity) > 0) cdr_sensitivity else NULL,
+  if (exists("cdr_by_group") && nrow(cdr_by_group) > 0) cdr_by_group else NULL,
+  if (exists("med_results") && nrow(med_results) > 0) {
+    med_results %>% mutate(Analysis = "Medical History") %>%
+      select(Analysis, Matrix, Condition, n, n_cases, OR_base, p_base, p_fdr_base)
+  } else NULL
+)
+if (nrow(supplementary_table_34) > 0) {
+  write_csv(supplementary_table_34, file.path(MANUSCRIPT_TABLES_SUPP, "Supplementary Table 34 - GNPC Clinical Associations.csv"))
+}
+```
+
+## 10.3 Fibrinogen by CDR Score (Visualization)
+
+```{r figure-cdr-boxplot, fig.width=12, fig.height=8}
+if ("CSF_all" %in% names(all_cohorts)) {
+  df_cdr <- all_cohorts[["CSF_all"]] %>% filter(!is.na(cdr), cdr >= 0, !is.na(fibrinogen))
+  if (nrow(df_cdr) > 50) {
+    # Use the diagnosis column from the data (already computed during cohort loading)
+    # Ensure Control is first, then other diagnoses
+    df_cdr$Diagnosis <- factor(df_cdr$diagnosis, levels = c("Control", "AD", "MCI", "PD", "FTD", "Other"))
+    df_cdr <- df_cdr %>% filter(Diagnosis != "Other")  # Remove "Other" for cleaner plot
+    
+    # Note: In strict controls, CDR should be 0. Any controls with CDR > 0 would be unexpected.
+    # Check and report
+    ctrl_cdr_nonzero <- df_cdr %>% filter(Diagnosis == "Control", cdr > 0)
+    if (nrow(ctrl_cdr_nonzero) > 0) {
+      cat("Note:", nrow(ctrl_cdr_nonzero), "control samples have CDR > 0. This may indicate loose control definition.\n")
+    }
+    
+    # Plot 1: Overall boxplot by CDR with blue-to-yellow gradient
+    # CDR scores: 0 (normal) = blue, increasing severity = yellow
+    cdr_levels <- sort(unique(df_cdr$cdr))
+    n_cdr <- length(cdr_levels)
+    # Blue-to-yellow gradient matching quartile colors
+    cdr_gradient <- colorRampPalette(c("#5DADE2", "#85C1E9", "#F9E79F", "#F4D03F"))(n_cdr)
+    names(cdr_gradient) <- as.character(cdr_levels)
+    
+    p1 <- ggplot(df_cdr, aes(x = factor(cdr), y = fibrinogen, fill = factor(cdr))) +
+      geom_boxplot(alpha = 0.7, outlier.shape = 16, outlier.size = 1.5, outlier.alpha = 0.5) +
+      scale_fill_manual(values = cdr_gradient, name = "CDR Score") +
+      labs(x = "CDR Score", y = "Fibrinogen (log2)", 
+           title = "Fibrinogen by CDR Score (All Samples)") +
+      theme_minimal(base_size = 11) + theme(legend.position = "none")
+    
+    # (CDR Combined and CDR By Diagnosis panels now shown as main Fig 6f,g; removed from Extended Data)
+  }
+}
+```
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```

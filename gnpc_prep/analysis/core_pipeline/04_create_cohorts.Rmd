@@ -1,0 +1,1077 @@
+---
+title: "GNPC Step 4: Create Comprehensive Cohorts with Strict and Loose Control Definitions"
+author: "Jonah Nadelmann Keller"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Overview
+
+**Purpose:** Create comprehensive cohorts with strict AND loose control definitions for thromboinflammation analysis.
+
+**Input:** Batch-corrected data from Step 3 (ComBat by contributor_code)
+
+**Control Definitions:**
+
+- **Strict Controls:** `recruited_control=2` + no disease flags + cognitively normal
+- **Loose Controls:** No disease flags + cognitively normal (any `recruited_control`)
+- **Cognitively Normal:** CDR ≤ 0, or if no CDR: MMSE ≥ 24, or if no MMSE: MOCA ≥ 24
+
+**Cognitive Cutoffs:**
+
+- CDR ≤ 0 (priority if available)
+- MMSE ≥ 24 (if no CDR)
+- MOCA ≥ 24 (if no CDR/MMSE; same as MMSE since medians are equal)
+
+**Cohorts Generated (for BOTH strict and loose):**
+
+1. **First Encounter CSF** - All diseases + substratified
+2. **First Encounter Plasma** - All diseases + substratified  
+3. **Longitudinal CSF** - All diseases + substratified (if n≥10)
+4. **Longitudinal Plasma** - All diseases + substratified (if n≥10)
+5. **CSF/Plasma Ratio** - Matched pairs + substratified
+
+**Key Features:**
+
+- Strict disease definitions excluding all neurological comorbidities
+- Cognitive normal requirement for controls (CDR/MMSE/MOCA)
+- "CI_No_Disease" category for cognitively impaired with no disease flags
+- Samples with unknown cognitive status excluded from controls
+
+---
+
+# Load Data and Libraries
+
+```{r load-libraries}
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(irlba)  # For fast truncated PCA
+
+temp_dir <- "../../data/temp_processing"
+
+# NEW DATA STRUCTURE (Deduplicated)
+# Disease data (AD, PD, FTD, ALS, MCI, all, ci_no_disease) is SHARED between
+# strict and loose cohorts - stored only in output_dir_strict.
+# 
+# Only CONTROL data differs between strict and loose definitions.
+# The loose directory will contain:
+#   - Symlinks to shared disease data in strict directory
+#   - Separate control subdirectories with loose control data
+#
+# This saves ~14GB of duplicate storage.
+
+output_dir_strict <- "../../data/thromboinflammation_cohorts"
+output_dir_loose <- "../../data/thromboinflammation_cohorts_loose"
+dir.create(output_dir_strict, showWarnings = FALSE, recursive = TRUE)
+dir.create(output_dir_loose, showWarnings = FALSE, recursive = TRUE)
+
+# Cognitive cutoffs
+MMSE_CUTOFF <- 24
+MOCA_CUTOFF <- 24  # Same as MMSE since medians are equal (26 vs 26)
+```
+
+```{r load-batch-corrected}
+# Load BATCH-CORRECTED data from Step 3
+batch_dir <- file.path(temp_dir, "batch_corrected")
+
+# Check if batch-corrected data exists
+if (file.exists(file.path(batch_dir, "csf_all_batch_corrected.rds"))) {
+  
+  cat("Loading BATCH-CORRECTED data from Step 3...\n\n")
+  
+  csf_data <- readRDS(file.path(batch_dir, "csf_all_batch_corrected.rds"))
+  plasma_data <- readRDS(file.path(batch_dir, "plasma_all_batch_corrected.rds"))
+  matched_pairs <- readRDS(file.path(batch_dir, "matched_pairs_table.rds"))
+  
+  # Extract expression (batch-corrected) and metadata
+  # Note: expression_combat is already samples x proteins (no transpose needed)
+  expr_csf <- as.data.frame(csf_data$expression_combat)
+  meta_csf <- csf_data$metadata
+  
+  expr_plasma <- as.data.frame(plasma_data$expression_combat)
+  meta_plasma <- plasma_data$metadata
+  
+  cat("Using BATCH-CORRECTED expression data\n")
+  cat("  CSF samples:", nrow(meta_csf), "\n")
+  cat("  Plasma samples:", nrow(meta_plasma), "\n")
+  
+} else {
+  
+  # Fallback to raw data if batch correction hasn't been run
+  warning("Batch-corrected data not found! Using RAW data instead.")
+  warning("Run 03_batch_correction.Rmd first for proper analysis.")
+  
+  checkpoint_file <- file.path(temp_dir, "step1_processed_data/checkpoint_pre_correction.rds")
+  checkpoint <- readRDS(checkpoint_file)
+  
+  expr_csf <- checkpoint$expr_soma_csf
+  meta_csf <- checkpoint$meta_soma_csf
+  expr_plasma <- checkpoint$expr_soma_edta
+  meta_plasma <- checkpoint$meta_soma_edta
+  
+  cat("Using RAW (non-batch-corrected) data\n")
+  cat("  CSF samples:", nrow(meta_csf), "\n")
+  cat("  Plasma samples:", nrow(meta_plasma), "\n")
+}
+```
+
+---
+
+# Define Cognitive Normal Status
+
+```{r define-cognitive-normal}
+# Function to determine cognitive normal status
+# Priority: CDR > MMSE > MOCA
+# Returns: TRUE (normal), FALSE (impaired), NA (unknown)
+assign_cognitive_status <- function(meta_df) {
+  
+  # Check test availability
+  meta_df$has_cdr <- !is.na(meta_df$cdr) & meta_df$cdr >= 0
+  meta_df$has_mmse <- meta_df$cognitive_test_battery == 'MMSE' & 
+                      !is.na(meta_df$cognitive_test_score) & 
+                      meta_df$cognitive_test_score >= 0
+  meta_df$has_moca <- meta_df$cognitive_test_battery == 'MOCA' & 
+                      !is.na(meta_df$cognitive_test_score) & 
+                      meta_df$cognitive_test_score >= 0
+  
+  # Initialize as NA (unknown)
+  meta_df$cog_normal <- NA
+  
+  # Apply hierarchical logic:
+  # 1. If has CDR, use CDR (CDR <= 0 = normal)
+  meta_df$cog_normal[meta_df$has_cdr] <- meta_df$cdr[meta_df$has_cdr] <= 0
+  
+  # 2. If no CDR but has MMSE, use MMSE (>= 24 = normal)
+  no_cdr_has_mmse <- !meta_df$has_cdr & meta_df$has_mmse
+  meta_df$cog_normal[no_cdr_has_mmse] <- meta_df$cognitive_test_score[no_cdr_has_mmse] >= MMSE_CUTOFF
+  
+  # 3. If no CDR/MMSE but has MOCA, use MOCA (>= 24 = normal)
+  no_cdr_has_moca <- !meta_df$has_cdr & meta_df$has_moca
+  meta_df$cog_normal[no_cdr_has_moca] <- meta_df$cognitive_test_score[no_cdr_has_moca] >= MOCA_CUTOFF
+  
+  return(meta_df)
+}
+
+# Apply to both CSF and Plasma
+meta_csf <- assign_cognitive_status(meta_csf)
+meta_plasma <- assign_cognitive_status(meta_plasma)
+
+cat("Cognitive Status Distribution (CSF):\n")
+cat("  Normal:", sum(meta_csf$cog_normal == TRUE, na.rm = TRUE), "\n")
+cat("  Impaired:", sum(meta_csf$cog_normal == FALSE, na.rm = TRUE), "\n")
+cat("  Unknown:", sum(is.na(meta_csf$cog_normal)), "\n")
+
+cat("\nCognitive Status Distribution (Plasma):\n")
+cat("  Normal:", sum(meta_plasma$cog_normal == TRUE, na.rm = TRUE), "\n")
+cat("  Impaired:", sum(meta_plasma$cog_normal == FALSE, na.rm = TRUE), "\n")
+cat("  Unknown:", sum(is.na(meta_plasma$cog_normal)), "\n")
+```
+
+---
+
+# Define Strict and Loose Disease Categories
+
+```{r define-diagnosis}
+# Function to assign both strict and loose diagnosis
+assign_diagnosis <- function(meta_df) {
+  
+  # Create binary disease indicators
+  meta_df$ad_binary <- as.integer(meta_df$ad == 1)
+  meta_df$pd_binary <- as.integer(meta_df$pd == 1)
+  meta_df$ftd_binary <- as.integer(meta_df$ftd == 1)
+  meta_df$als_binary <- as.integer(meta_df$als == 1)
+  meta_df$mci_binary <- as.integer(meta_df$mci_sci == 1)
+  
+  # Count total neurological diseases per patient
+  meta_df$disease_count <- rowSums(
+    meta_df[, c('ad_binary', 'pd_binary', 'ftd_binary', 'als_binary', 'mci_binary')],
+    na.rm = TRUE
+  )
+  
+  # STRICT DIAGNOSIS
+  meta_df$Diagnosis_Strict <- 'Other'
+  
+  # Strict controls: recruited_control=2 AND no diseases AND cognitively normal
+  is_strict_control <- meta_df$recruited_control == 2 & 
+                       meta_df$disease_count == 0 & 
+                       meta_df$cog_normal == TRUE
+  is_strict_control[is.na(is_strict_control)] <- FALSE
+  meta_df$Diagnosis_Strict[is_strict_control] <- 'Control'
+  
+  # Cognitively Impaired - No Known Disease (recruited controls who are impaired)
+  is_ci_no_disease <- meta_df$disease_count == 0 & 
+                      meta_df$cog_normal == FALSE
+  is_ci_no_disease[is.na(is_ci_no_disease)] <- FALSE
+  meta_df$Diagnosis_Strict[is_ci_no_disease] <- 'CI_No_Disease'
+  
+  # Assign diseases by priority: AD > PD > FTD > ALS > MCI
+  meta_df$Diagnosis_Strict[meta_df$ad == 1] <- 'AD'
+  meta_df$Diagnosis_Strict[meta_df$pd == 1 & meta_df$ad != 1] <- 'PD'
+  meta_df$Diagnosis_Strict[meta_df$ftd == 1 & meta_df$ad != 1 & meta_df$pd != 1] <- 'FTD'
+  meta_df$Diagnosis_Strict[meta_df$als == 1 & meta_df$ad != 1 & meta_df$pd != 1 & meta_df$ftd != 1] <- 'ALS'
+  meta_df$Diagnosis_Strict[meta_df$mci_sci == 1 & meta_df$disease_count == 1] <- 'MCI'
+  
+  # LOOSE DIAGNOSIS
+  meta_df$Diagnosis_Loose <- 'Other'
+  
+  # Loose controls: no diseases AND cognitively normal (any recruited_control)
+  is_loose_control <- meta_df$disease_count == 0 & 
+                      meta_df$cog_normal == TRUE
+  is_loose_control[is.na(is_loose_control)] <- FALSE
+  meta_df$Diagnosis_Loose[is_loose_control] <- 'Control'
+  
+  # Cognitively Impaired - No Known Disease
+  meta_df$Diagnosis_Loose[is_ci_no_disease] <- 'CI_No_Disease'
+  
+  # Assign diseases by priority: AD > PD > FTD > ALS > MCI
+  meta_df$Diagnosis_Loose[meta_df$ad == 1] <- 'AD'
+  meta_df$Diagnosis_Loose[meta_df$pd == 1 & meta_df$ad != 1] <- 'PD'
+  meta_df$Diagnosis_Loose[meta_df$ftd == 1 & meta_df$ad != 1 & meta_df$pd != 1] <- 'FTD'
+  meta_df$Diagnosis_Loose[meta_df$als == 1 & meta_df$ad != 1 & meta_df$pd != 1 & meta_df$ftd != 1] <- 'ALS'
+  meta_df$Diagnosis_Loose[meta_df$mci_sci == 1 & meta_df$disease_count == 1] <- 'MCI'
+  
+  # Flag for loose control status (for easy filtering)
+  meta_df$is_loose_control <- is_loose_control
+  meta_df$is_strict_control <- is_strict_control
+  
+  return(meta_df)
+}
+
+# Apply to both CSF and Plasma
+meta_csf <- assign_diagnosis(meta_csf)
+meta_plasma <- assign_diagnosis(meta_plasma)
+
+cat("\n=== STRICT Diagnosis Distribution (CSF) ===\n")
+print(table(meta_csf$Diagnosis_Strict, useNA = 'ifany'))
+
+cat("\n=== LOOSE Diagnosis Distribution (CSF) ===\n")
+print(table(meta_csf$Diagnosis_Loose, useNA = 'ifany'))
+
+cat("\n=== STRICT Diagnosis Distribution (Plasma) ===\n")
+print(table(meta_plasma$Diagnosis_Strict, useNA = 'ifany'))
+
+cat("\n=== LOOSE Diagnosis Distribution (Plasma) ===\n")
+print(table(meta_plasma$Diagnosis_Loose, useNA = 'ifany'))
+
+# Summary comparison
+cat("\n=== CONTROL COMPARISON (CSF) ===\n")
+cat("Strict controls:", sum(meta_csf$Diagnosis_Strict == 'Control'), "\n")
+cat("Loose controls:", sum(meta_csf$Diagnosis_Loose == 'Control'), "\n")
+cat("Additional loose:", sum(meta_csf$Diagnosis_Loose == 'Control') - sum(meta_csf$Diagnosis_Strict == 'Control'), "\n")
+cat("CI_No_Disease:", sum(meta_csf$Diagnosis_Strict == 'CI_No_Disease'), "\n")
+```
+
+---
+
+# Helper Functions
+
+```{r helper-functions}
+# Function to create cohort with substratification
+# diagnosis_col: which column to use for stratification ("Diagnosis_Strict" or "Diagnosis_Loose")
+create_cohort <- function(expr_data, meta_data, cohort_name, min_n = 10, 
+                          diagnosis_col = "Diagnosis_Strict") {
+  
+  # Filter to patient samples only
+  patient_samples <- meta_data %>% filter(!is.na(patient_id))
+  expr_filtered <- expr_data[patient_samples$sample_id, ]
+  
+  # Combine metadata and expression
+  combined <- cbind(patient_samples, expr_filtered)
+  
+  # Create main cohort
+  cohort_list <- list(
+    all = list(
+      expr = expr_filtered,
+      meta = patient_samples,
+      combined = combined
+    )
+  )
+  
+  # Substratify by diagnosis
+  diagnoses <- unique(patient_samples[[diagnosis_col]])
+  diagnoses <- diagnoses[!is.na(diagnoses)]
+  
+  for (diag in diagnoses) {
+    diag_samples <- patient_samples %>% filter(.data[[diagnosis_col]] == diag)
+    
+    # Only include if n >= min_n
+    if (nrow(diag_samples) >= min_n) {
+      diag_expr <- expr_data[diag_samples$sample_id, ]
+      diag_combined <- cbind(diag_samples, diag_expr)
+      
+      cohort_list[[tolower(diag)]] <- list(
+        expr = diag_expr,
+        meta = diag_samples,
+        combined = diag_combined
+      )
+    }
+  }
+  
+  return(cohort_list)
+}
+
+# Function to calculate PC1 and PC2 from expression matrix
+# Returns a data frame with sample_id, expr_pc1, expr_pc2, and total_protein (median)
+# Uses irlba for FAST truncated PCA (only computes first 2 components)
+calculate_expression_pcs <- function(expr_df) {
+  # Get seq columns
+  seq_cols <- grep("^seq_", colnames(expr_df), value = TRUE)
+  if (length(seq_cols) < 10) return(NULL)
+  
+  expr_matrix <- as.matrix(expr_df[, seq_cols])
+  
+  # Log2 transform if not already (check if max > 100)
+  if (max(expr_matrix, na.rm = TRUE) > 100) {
+    expr_matrix <- log2(expr_matrix + 1)
+  }
+  
+  # Calculate total protein (median expression per sample) - fast fallback
+  total_protein <- apply(expr_matrix, 1, median, na.rm = TRUE)
+  total_protein_scaled <- scale(total_protein)[, 1]
+  
+  # Remove columns with too many NAs for PCA
+  na_prop <- colMeans(is.na(expr_matrix))
+  expr_clean <- expr_matrix[, na_prop < 0.5]
+  
+  # Impute remaining NAs with column medians (vectorized for speed)
+  col_medians <- apply(expr_clean, 2, median, na.rm = TRUE)
+  for (j in 1:ncol(expr_clean)) {
+    na_idx <- is.na(expr_clean[, j])
+    if (any(na_idx)) {
+      expr_clean[na_idx, j] <- col_medians[j]
+    }
+  }
+  
+  # Center and scale manually for irlba
+  expr_centered <- scale(expr_clean, center = TRUE, scale = TRUE)
+  
+  # Run FAST truncated PCA using irlba (only computes 2 components)
+  pc_result <- tryCatch({
+    pca <- irlba::prcomp_irlba(expr_centered, n = 2, center = FALSE, scale. = FALSE)
+    data.frame(
+      expr_pc1 = scale(pca$x[, 1])[, 1],
+      expr_pc2 = scale(pca$x[, 2])[, 1]
+    )
+  }, error = function(e) {
+    # Fallback: use total protein as PC1 proxy
+    cat("      PCA failed, using total_protein as fallback\n")
+    data.frame(
+      expr_pc1 = total_protein_scaled,
+      expr_pc2 = NA_real_
+    )
+  })
+  
+  pc_result$total_protein <- total_protein_scaled
+  pc_result$sample_id <- rownames(expr_df)
+  
+  return(pc_result)
+}
+
+# Function to save cohort
+# Updated to support deduplicated structure:
+# - Disease subgroups saved to output_dir (shared location)
+# - Control subgroups saved to control_output_dir (separate for strict/loose)
+# - NOW INCLUDES: PC1, PC2, and total_protein in metadata
+save_cohort <- function(cohort_list, cohort_name, output_dir, control_output_dir = NULL) {
+  
+  # If no separate control dir specified, use same as output_dir
+  if (is.null(control_output_dir)) {
+    control_output_dir <- output_dir
+  }
+  
+  cohort_dir <- file.path(output_dir, cohort_name)
+  control_cohort_dir <- file.path(control_output_dir, cohort_name)
+  dir.create(cohort_dir, showWarnings = FALSE, recursive = TRUE)
+  dir.create(control_cohort_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  # Save full cohort (to main output dir)
+  saveRDS(cohort_list, file.path(cohort_dir, paste0(cohort_name, "_full.rds")))
+  
+  # Save each substratification
+  subgroup_names <- names(cohort_list)
+  for (i in seq_along(subgroup_names)) {
+    subgroup <- subgroup_names[i]
+    cat(sprintf("    [%d/%d] Saving %s (calculating PCs)...\n", i, length(subgroup_names), subgroup))
+    
+    # Determine output directory: controls go to control_output_dir, others to output_dir
+    if (subgroup == "control") {
+      subgroup_dir <- file.path(control_cohort_dir, subgroup)
+    } else {
+      subgroup_dir <- file.path(cohort_dir, subgroup)
+    }
+    dir.create(subgroup_dir, showWarnings = FALSE, recursive = TRUE)
+    
+    # Calculate PC1, PC2, and total_protein from expression
+    expr_df <- cohort_list[[subgroup]]$expr
+    pc_data <- calculate_expression_pcs(expr_df)
+    
+    # Add PCs to metadata
+    meta_df <- cohort_list[[subgroup]]$meta
+    if (!is.null(pc_data)) {
+      # Match by row order (same as expression)
+      meta_df$expr_pc1 <- pc_data$expr_pc1
+      meta_df$expr_pc2 <- pc_data$expr_pc2
+      meta_df$total_protein <- pc_data$total_protein
+    }
+    
+    # Save RDS (with updated meta)
+    cohort_list[[subgroup]]$meta <- meta_df
+    saveRDS(cohort_list[[subgroup]], 
+            file.path(subgroup_dir, paste0(cohort_name, "_", subgroup, ".rds")))
+    
+    # Save separate expr, meta, and merged CSVs (matching thromboinflammation structure)
+    # Expression: sample_id + seq_* columns only
+    expr_out <- expr_df
+    expr_out$sample_id <- rownames(expr_out)
+    seq_cols <- grep("^seq_", colnames(expr_out), value = TRUE)
+    expr_out <- expr_out[, c("sample_id", seq_cols)]
+    write.csv(expr_out, 
+              file.path(subgroup_dir, paste0(cohort_name, "_", subgroup, "_expr.csv")),
+              row.names = FALSE)
+    
+    # Metadata: non-seq columns only (now includes expr_pc1, expr_pc2, total_protein)
+    meta_cols <- colnames(meta_df)[!grepl("^seq_", colnames(meta_df))]
+    meta_out <- meta_df[, meta_cols]
+    write.csv(meta_out, 
+              file.path(subgroup_dir, paste0(cohort_name, "_", subgroup, "_meta.csv")),
+              row.names = FALSE)
+    
+    # Merged: combined (add PCs to combined too)
+    combined_df <- cohort_list[[subgroup]]$combined
+    if (!is.null(pc_data)) {
+      combined_df$expr_pc1 <- pc_data$expr_pc1
+      combined_df$expr_pc2 <- pc_data$expr_pc2
+      combined_df$total_protein <- pc_data$total_protein
+    }
+    write.csv(combined_df, 
+              file.path(subgroup_dir, paste0(cohort_name, "_", subgroup, "_merged.csv")),
+              row.names = FALSE)
+  }
+  
+  # Create summary
+  summary_df <- data.frame(
+    Subgroup = names(cohort_list),
+    N_Samples = sapply(cohort_list, function(x) nrow(x$meta)),
+    N_Patients = sapply(cohort_list, function(x) n_distinct(x$meta$patient_id)),
+    N_Proteins = sapply(cohort_list, function(x) ncol(x$expr))
+  )
+  
+  write.csv(summary_df, 
+            file.path(cohort_dir, paste0(cohort_name, "_summary.csv")),
+            row.names = FALSE)
+  
+  return(summary_df)
+}
+```
+
+---
+
+# Cohort 1: First Encounter CSF
+
+```{r cohort1-first-csf}
+cat("\n=== COHORT 1: FIRST ENCOUNTER CSF ===\n\n")
+
+# Filter to first visit only AND age >= 37 years
+meta_csf_first <- meta_csf %>%
+  filter(sample_type == "Sample", visit == 1, age_at_visit >= 37)
+
+cat("Samples after age filter (>= 37 years):", nrow(meta_csf_first), "\n")
+
+expr_csf_first <- expr_csf[meta_csf_first$sample_id, ]
+
+# Create STRICT cohort
+cat("Creating STRICT cohort...\n")
+cohort_csf_first_strict <- create_cohort(
+  expr_csf_first, 
+  meta_csf_first, 
+  "first_encounter_csf",
+  min_n = 10,
+  diagnosis_col = "Diagnosis_Strict"
+)
+
+# Save STRICT
+summary_csf_first_strict <- save_cohort(cohort_csf_first_strict, "first_encounter_csf", output_dir_strict)
+
+cat("\nFirst Encounter CSF Summary (STRICT):\n")
+print(summary_csf_first_strict)
+
+# Create LOOSE cohort
+cat("\nCreating LOOSE cohort...\n")
+cohort_csf_first_loose <- create_cohort(
+  expr_csf_first, 
+  meta_csf_first, 
+  "first_encounter_csf",
+  min_n = 10,
+  diagnosis_col = "Diagnosis_Loose"
+)
+
+# Save LOOSE (disease data to shared strict dir, controls to loose dir)
+summary_csf_first_loose <- save_cohort(cohort_csf_first_loose, "first_encounter_csf", 
+                                        output_dir_strict, control_output_dir = output_dir_loose)
+
+cat("\nFirst Encounter CSF Summary (LOOSE):\n")
+print(summary_csf_first_loose)
+```
+
+**First Encounter CSF Cohort Created:**
+
+```{r display-csf-first}
+cat("STRICT Cohort:\n")
+kable(summary_csf_first_strict, caption = "First Encounter CSF - STRICT") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\nLOOSE Cohort:\n")
+kable(summary_csf_first_loose, caption = "First Encounter CSF - LOOSE") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Cohort 2: First Encounter Plasma
+
+```{r cohort2-first-plasma}
+cat("\n=== COHORT 2: FIRST ENCOUNTER PLASMA ===\n\n")
+
+# Filter to first visit only AND age >= 37 years
+meta_plasma_first <- meta_plasma %>%
+  filter(sample_type == "Sample", visit == 1, age_at_visit >= 37)
+
+cat("Samples after age filter (>= 37 years):", nrow(meta_plasma_first), "\n")
+
+expr_plasma_first <- expr_plasma[meta_plasma_first$sample_id, ]
+
+# Create STRICT cohort
+cat("Creating STRICT cohort...\n")
+cohort_plasma_first_strict <- create_cohort(
+  expr_plasma_first, 
+  meta_plasma_first, 
+  "first_encounter_plasma",
+  min_n = 10,
+  diagnosis_col = "Diagnosis_Strict"
+)
+
+# Save STRICT
+summary_plasma_first_strict <- save_cohort(cohort_plasma_first_strict, "first_encounter_plasma", output_dir_strict)
+
+cat("\nFirst Encounter Plasma Summary (STRICT):\n")
+print(summary_plasma_first_strict)
+
+# Create LOOSE cohort
+cat("\nCreating LOOSE cohort...\n")
+cohort_plasma_first_loose <- create_cohort(
+  expr_plasma_first, 
+  meta_plasma_first, 
+  "first_encounter_plasma",
+  min_n = 10,
+  diagnosis_col = "Diagnosis_Loose"
+)
+
+# Save LOOSE (disease data to shared strict dir, controls to loose dir)
+summary_plasma_first_loose <- save_cohort(cohort_plasma_first_loose, "first_encounter_plasma", 
+                                           output_dir_strict, control_output_dir = output_dir_loose)
+
+cat("\nFirst Encounter Plasma Summary (LOOSE):\n")
+print(summary_plasma_first_loose)
+```
+
+**First Encounter Plasma Cohort Created:**
+
+```{r display-plasma-first}
+cat("STRICT Cohort:\n")
+kable(summary_plasma_first_strict, caption = "First Encounter Plasma - STRICT") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\nLOOSE Cohort:\n")
+kable(summary_plasma_first_loose, caption = "First Encounter Plasma - LOOSE") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Cohort 3: Longitudinal CSF
+
+```{r cohort3-longitudinal-csf}
+cat("\n=== COHORT 3: LONGITUDINAL CSF ===\n\n")
+
+# Identify patients with multiple visits
+meta_csf_patient <- meta_csf %>%
+  filter(sample_type == "Sample", !is.na(patient_id))
+
+patient_visits_csf <- meta_csf_patient %>%
+  group_by(patient_id) %>%
+  summarize(n_visits = n(), .groups = "drop") %>%
+  filter(n_visits >= 2)
+
+cat("Patients with >=2 CSF visits:", nrow(patient_visits_csf), "\n")
+
+# Filter to longitudinal patients
+meta_csf_long <- meta_csf_patient %>%
+  filter(patient_id %in% patient_visits_csf$patient_id)
+
+expr_csf_long <- expr_csf[meta_csf_long$sample_id, ]
+
+# Create STRICT cohort
+cohort_csf_long_strict <- create_cohort(
+  expr_csf_long, 
+  meta_csf_long, 
+  "longitudinal_csf",
+  min_n = 0,
+  diagnosis_col = "Diagnosis_Strict"
+)
+
+# Save STRICT
+summary_csf_long_strict <- save_cohort(cohort_csf_long_strict, "longitudinal_csf", output_dir_strict)
+
+cat("\nLongitudinal CSF Summary (STRICT):\n")
+print(summary_csf_long_strict)
+
+# Create LOOSE cohort
+cohort_csf_long_loose <- create_cohort(
+  expr_csf_long, 
+  meta_csf_long, 
+  "longitudinal_csf",
+  min_n = 0,
+  diagnosis_col = "Diagnosis_Loose"
+)
+
+# Save LOOSE (disease data to shared strict dir, controls to loose dir)
+summary_csf_long_loose <- save_cohort(cohort_csf_long_loose, "longitudinal_csf", 
+                                       output_dir_strict, control_output_dir = output_dir_loose)
+
+cat("\nLongitudinal CSF Summary (LOOSE):\n")
+print(summary_csf_long_loose)
+```
+
+**Longitudinal CSF Cohort Created:**
+
+```{r display-csf-long}
+cat("STRICT Cohort:\n")
+kable(summary_csf_long_strict, caption = "Longitudinal CSF - STRICT") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\nLOOSE Cohort:\n")
+kable(summary_csf_long_loose, caption = "Longitudinal CSF - LOOSE") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Cohort 4: Longitudinal Plasma
+
+```{r cohort4-longitudinal-plasma}
+cat("\n=== COHORT 4: LONGITUDINAL PLASMA ===\n\n")
+
+# Identify patients with multiple visits
+meta_plasma_patient <- meta_plasma %>%
+  filter(sample_type == "Sample", !is.na(patient_id))
+
+patient_visits_plasma <- meta_plasma_patient %>%
+  group_by(patient_id) %>%
+  summarize(n_visits = n(), .groups = "drop") %>%
+  filter(n_visits >= 2)
+
+cat("Patients with >=2 Plasma visits:", nrow(patient_visits_plasma), "\n")
+
+# Filter to longitudinal patients
+meta_plasma_long <- meta_plasma_patient %>%
+  filter(patient_id %in% patient_visits_plasma$patient_id)
+
+expr_plasma_long <- expr_plasma[meta_plasma_long$sample_id, ]
+
+# Create STRICT cohort
+cohort_plasma_long_strict <- create_cohort(
+  expr_plasma_long, 
+  meta_plasma_long, 
+  "longitudinal_plasma",
+  min_n = 0,
+  diagnosis_col = "Diagnosis_Strict"
+)
+
+# Save STRICT
+summary_plasma_long_strict <- save_cohort(cohort_plasma_long_strict, "longitudinal_plasma", output_dir_strict)
+
+cat("\nLongitudinal Plasma Summary (STRICT):\n")
+print(summary_plasma_long_strict)
+
+# Create LOOSE cohort
+cohort_plasma_long_loose <- create_cohort(
+  expr_plasma_long, 
+  meta_plasma_long, 
+  "longitudinal_plasma",
+  min_n = 0,
+  diagnosis_col = "Diagnosis_Loose"
+)
+
+# Save LOOSE (disease data to shared strict dir, controls to loose dir)
+summary_plasma_long_loose <- save_cohort(cohort_plasma_long_loose, "longitudinal_plasma", 
+                                          output_dir_strict, control_output_dir = output_dir_loose)
+
+cat("\nLongitudinal Plasma Summary (LOOSE):\n")
+print(summary_plasma_long_loose)
+```
+
+**Longitudinal Plasma Cohort Created:**
+
+```{r display-plasma-long}
+cat("STRICT Cohort:\n")
+kable(summary_plasma_long_strict, caption = "Longitudinal Plasma - STRICT") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\nLOOSE Cohort:\n")
+kable(summary_plasma_long_loose, caption = "Longitudinal Plasma - LOOSE") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Cohort 5: CSF/Plasma Ratio (First Encounter Only)
+
+```{r cohort5-ratio}
+cat("\n=== COHORT 5: CSF/PLASMA RATIO (FIRST ENCOUNTER) ===\n\n")
+
+# IMPORTANT: Use first encounter only (visit == 1) AND age >= 37 years to ensure ratio cohort
+# is a proper subset of first_encounter_csf and first_encounter_plasma
+meta_csf_ratio <- meta_csf %>%
+  filter(sample_type == "Sample", visit == 1, !is.na(patient_id), age_at_visit >= 37) %>%
+  mutate(patient_visit = paste(patient_id, visit, sep = "_"))
+
+meta_plasma_ratio <- meta_plasma %>%
+  filter(sample_type == "Sample", visit == 1, !is.na(patient_id), age_at_visit >= 37) %>%
+  mutate(patient_visit = paste(patient_id, visit, sep = "_"))
+
+cat("CSF samples after age filter (>= 37 years):", nrow(meta_csf_ratio), "\n")
+cat("Plasma samples after age filter (>= 37 years):", nrow(meta_plasma_ratio), "\n")
+
+# Find matched pairs
+matched_keys <- intersect(meta_csf_ratio$patient_visit, meta_plasma_ratio$patient_visit)
+
+cat("Matched CSF-Plasma pairs:", length(matched_keys), "\n")
+
+# Get matched samples
+matched_csf <- meta_csf_ratio %>% filter(patient_visit %in% matched_keys)
+matched_plasma <- meta_plasma_ratio %>% filter(patient_visit %in% matched_keys)
+
+# Align CSF and Plasma by patient_visit
+matched_csf <- matched_csf %>% arrange(patient_visit)
+matched_plasma <- matched_plasma %>% arrange(patient_visit)
+
+# Ensure same order
+stopifnot(all(matched_csf$patient_visit == matched_plasma$patient_visit))
+
+# Get expression matrices
+expr_csf_matched <- expr_csf[matched_csf$sample_id, ]
+expr_plasma_matched <- expr_plasma[matched_plasma$sample_id, ]
+
+# Get common proteins
+common_proteins <- intersect(colnames(expr_csf_matched), colnames(expr_plasma_matched))
+cat("Common proteins for ratio:", length(common_proteins), "\n")
+
+expr_csf_matched <- expr_csf_matched[, common_proteins]
+expr_plasma_matched <- expr_plasma_matched[, common_proteins]
+
+# Calculate ratio (CSF / Plasma) - use matrices to avoid data.frame issues
+expr_ratio <- as.data.frame(as.matrix(expr_csf_matched) / as.matrix(expr_plasma_matched))
+
+# Use CSF metadata for ratio cohort
+meta_ratio <- matched_csf
+rownames(expr_ratio) <- meta_ratio$sample_id
+
+# Create STRICT cohort
+cohort_ratio_strict <- create_cohort(
+  expr_ratio, 
+  meta_ratio, 
+  "csf_plasma_ratio",
+  min_n = 10,
+  diagnosis_col = "Diagnosis_Strict"
+)
+
+# Save STRICT
+summary_ratio_strict <- save_cohort(cohort_ratio_strict, "csf_plasma_ratio", output_dir_strict)
+
+cat("\nCSF/Plasma Ratio Summary (STRICT):\n")
+print(summary_ratio_strict)
+
+# Create LOOSE cohort
+cohort_ratio_loose <- create_cohort(
+  expr_ratio, 
+  meta_ratio, 
+  "csf_plasma_ratio",
+  min_n = 10,
+  diagnosis_col = "Diagnosis_Loose"
+)
+
+# Save LOOSE (disease data to shared strict dir, controls to loose dir)
+summary_ratio_loose <- save_cohort(cohort_ratio_loose, "csf_plasma_ratio", 
+                                    output_dir_strict, control_output_dir = output_dir_loose)
+
+cat("\nCSF/Plasma Ratio Summary (LOOSE):\n")
+print(summary_ratio_loose)
+```
+
+**CSF/Plasma Ratio Cohort Created:**
+
+```{r display-ratio}
+cat("STRICT Cohort:\n")
+kable(summary_ratio_strict, caption = "CSF/Plasma Ratio - STRICT") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\nLOOSE Cohort:\n")
+kable(summary_ratio_loose, caption = "CSF/Plasma Ratio - LOOSE") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Summary of All Cohorts
+
+```{r final-summary}
+# STRICT summaries
+all_summaries_strict <- list(
+  "First Encounter CSF" = summary_csf_first_strict,
+  "First Encounter Plasma" = summary_plasma_first_strict,
+  "Longitudinal CSF" = summary_csf_long_strict,
+  "Longitudinal Plasma" = summary_plasma_long_strict,
+  "CSF/Plasma Ratio" = summary_ratio_strict
+)
+
+# LOOSE summaries
+all_summaries_loose <- list(
+  "First Encounter CSF" = summary_csf_first_loose,
+  "First Encounter Plasma" = summary_plasma_first_loose,
+  "Longitudinal CSF" = summary_csf_long_loose,
+  "Longitudinal Plasma" = summary_plasma_long_loose,
+  "CSF/Plasma Ratio" = summary_ratio_loose
+)
+
+# Create comprehensive summary for STRICT
+cohort_overview_strict <- data.frame(
+  Cohort = names(all_summaries_strict),
+  Total_Samples = sapply(all_summaries_strict, function(x) x$N_Samples[x$Subgroup == "all"]),
+  Total_Patients = sapply(all_summaries_strict, function(x) x$N_Patients[x$Subgroup == "all"]),
+  N_Controls = sapply(all_summaries_strict, function(x) {
+    ctrl_row <- x$N_Samples[x$Subgroup == "control"]
+    if (length(ctrl_row) == 0) 0 else ctrl_row
+  }),
+  N_Subgroups = sapply(all_summaries_strict, nrow) - 1
+)
+
+# Create comprehensive summary for LOOSE
+cohort_overview_loose <- data.frame(
+  Cohort = names(all_summaries_loose),
+  Total_Samples = sapply(all_summaries_loose, function(x) x$N_Samples[x$Subgroup == "all"]),
+  Total_Patients = sapply(all_summaries_loose, function(x) x$N_Patients[x$Subgroup == "all"]),
+  N_Controls = sapply(all_summaries_loose, function(x) {
+    ctrl_row <- x$N_Samples[x$Subgroup == "control"]
+    if (length(ctrl_row) == 0) 0 else ctrl_row
+  }),
+  N_Subgroups = sapply(all_summaries_loose, nrow) - 1
+)
+
+cat("\n=== COMPREHENSIVE COHORT OVERVIEW (STRICT) ===\n\n")
+print(cohort_overview_strict)
+
+cat("\n=== COMPREHENSIVE COHORT OVERVIEW (LOOSE) ===\n\n")
+print(cohort_overview_loose)
+
+# Save overviews
+write.csv(cohort_overview_strict, 
+          file.path(output_dir_strict, "cohort_overview.csv"),
+          row.names = FALSE)
+
+write.csv(cohort_overview_loose, 
+          file.path(output_dir_loose, "cohort_overview_loose.csv"),
+          row.names = FALSE)
+
+# Control comparison
+cat("\n=== CONTROL COMPARISON ===\n")
+cat("First Encounter CSF:\n")
+cat("  Strict controls:", cohort_overview_strict$N_Controls[1], "\n")
+cat("  Loose controls:", cohort_overview_loose$N_Controls[1], "\n")
+cat("  Additional loose:", cohort_overview_loose$N_Controls[1] - cohort_overview_strict$N_Controls[1], "\n")
+```
+
+**All Cohorts Summary:**
+
+```{r display-overview}
+cat("STRICT Cohorts:\n")
+kable(cohort_overview_strict, caption = "Comprehensive Cohort Overview - STRICT") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\nLOOSE Cohorts:\n")
+kable(cohort_overview_loose, caption = "Comprehensive Cohort Overview - LOOSE") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Export Markers for Thromboinflammation Analysis
+
+```{r export-markers}
+# Key neurodegeneration and thromboinflammation markers
+key_markers <- c(
+  'seq_13242_134',  # SHANK3
+  'seq_15325_14',   # GAP43
+  'seq_17367_5',    # STMN1
+  'seq_18303_39',   # NG36
+  'seq_4907_56'     # Fibrinogen
+)
+
+# Export marker data for each cohort (both strict and loose)
+marker_dir_strict <- file.path(output_dir_strict, "key_markers")
+marker_dir_loose <- file.path(output_dir_loose, "key_markers")
+dir.create(marker_dir_strict, showWarnings = FALSE, recursive = TRUE)
+dir.create(marker_dir_loose, showWarnings = FALSE, recursive = TRUE)
+
+export_markers <- function(cohort_list, cohort_name, marker_dir, diagnosis_col = "Diagnosis_Strict") {
+  for (subgroup in names(cohort_list)) {
+    meta <- cohort_list[[subgroup]]$meta
+    expr <- cohort_list[[subgroup]]$expr
+    
+    # Select key markers
+    markers_present <- key_markers[key_markers %in% colnames(expr)]
+    
+    if (length(markers_present) > 0) {
+      marker_data <- cbind(
+        meta[, c('patient_id', 'visit', 'age_at_visit', 'sex', diagnosis_col)],
+        expr[, markers_present, drop = FALSE]
+      )
+      
+      write.csv(marker_data,
+                file.path(marker_dir, paste0(cohort_name, "_", subgroup, "_markers.csv")),
+                row.names = FALSE)
+    }
+  }
+}
+
+# Export STRICT markers
+export_markers(cohort_csf_first_strict, "first_csf", marker_dir_strict, "Diagnosis_Strict")
+export_markers(cohort_plasma_first_strict, "first_plasma", marker_dir_strict, "Diagnosis_Strict")
+export_markers(cohort_csf_long_strict, "longitudinal_csf", marker_dir_strict, "Diagnosis_Strict")
+export_markers(cohort_plasma_long_strict, "longitudinal_plasma", marker_dir_strict, "Diagnosis_Strict")
+export_markers(cohort_ratio_strict, "ratio", marker_dir_strict, "Diagnosis_Strict")
+
+# Export LOOSE markers
+export_markers(cohort_csf_first_loose, "first_csf", marker_dir_loose, "Diagnosis_Loose")
+export_markers(cohort_plasma_first_loose, "first_plasma", marker_dir_loose, "Diagnosis_Loose")
+export_markers(cohort_csf_long_loose, "longitudinal_csf", marker_dir_loose, "Diagnosis_Loose")
+export_markers(cohort_plasma_long_loose, "longitudinal_plasma", marker_dir_loose, "Diagnosis_Loose")
+export_markers(cohort_ratio_loose, "ratio", marker_dir_loose, "Diagnosis_Loose")
+
+cat("\nKey markers exported to:\n")
+cat("  STRICT:", marker_dir_strict, "\n")
+cat("  LOOSE:", marker_dir_loose, "\n")
+```
+
+---
+
+# Create Symlinks for Loose Directory
+
+This section creates symlinks in the loose cohorts directory pointing to the shared disease data in the strict directory. This enables the loose directory to be used transparently while avoiding data duplication.
+
+```{r create-symlinks}
+# Create symlinks for disease subgroups in loose directory
+# This allows scripts to read from either directory transparently
+
+disease_subgroups <- c("ad", "pd", "ftd", "als", "mci", "all", "ci_no_disease")
+cohort_types <- c("first_encounter_csf", "first_encounter_plasma", 
+                  "longitudinal_csf", "longitudinal_plasma", "csf_plasma_ratio")
+
+cat("\n=== Creating symlinks for deduplicated data structure ===\n\n")
+
+for (cohort in cohort_types) {
+  for (disease in disease_subgroups) {
+    strict_path <- file.path(output_dir_strict, cohort, disease)
+    loose_path <- file.path(output_dir_loose, cohort, disease)
+    
+    # Only create symlink if:
+    # 1. Strict path exists (has data)
+    # 2. Loose path doesn't exist OR is not a symlink
+    if (dir.exists(strict_path)) {
+      # Ensure parent directory exists
+      dir.create(file.path(output_dir_loose, cohort), showWarnings = FALSE, recursive = TRUE)
+      
+      # Remove existing directory if it's not a symlink (avoid duplicates)
+      if (dir.exists(loose_path) && !Sys.readlink(loose_path) != "") {
+        # It's a real directory, not a symlink - remove it
+        unlink(loose_path, recursive = TRUE)
+        cat("  Removed duplicate:", loose_path, "\n")
+      }
+      
+      # Create symlink if it doesn't exist
+      if (!file.exists(loose_path)) {
+        # Calculate relative path: ../../thromboinflammation_cohorts/cohort/disease
+        rel_path <- file.path("../../thromboinflammation_cohorts", cohort, disease)
+        
+        tryCatch({
+          file.symlink(rel_path, loose_path)
+          cat("  Linked:", cohort, "/", disease, "\n")
+        }, error = function(e) {
+          cat("  Failed to link:", cohort, "/", disease, "-", e$message, "\n")
+        })
+      }
+    }
+  }
+}
+
+cat("\n=== Symlink creation complete ===\n")
+cat("\nDisk usage after deduplication:\n")
+system(paste("du -sh", output_dir_strict, output_dir_loose))
+```
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```
+
+---
+
+# Completion
+
+**All cohorts created and exported successfully!**
+
+**Output Directories:**
+
+- STRICT: `r output_dir_strict`
+- LOOSE: `r output_dir_loose`
+
+**Control Definitions:**
+
+- **Strict Controls:** `recruited_control=2` + no disease flags + cognitively normal (CDR ≤ 0 / MMSE ≥ 24 / MOCA ≥ 24)
+- **Loose Controls:** No disease flags + cognitively normal (any `recruited_control`)
+- **CI_No_Disease:** No disease flags + cognitively impaired
+
+**Cohorts (STRICT):**
+
+1. First Encounter CSF (n=`r cohort_overview_strict$Total_Samples[1]`, controls=`r cohort_overview_strict$N_Controls[1]`)
+2. First Encounter Plasma (n=`r cohort_overview_strict$Total_Samples[2]`, controls=`r cohort_overview_strict$N_Controls[2]`)
+3. Longitudinal CSF (n=`r cohort_overview_strict$Total_Samples[3]`)
+4. Longitudinal Plasma (n=`r cohort_overview_strict$Total_Samples[4]`)
+5. CSF/Plasma Ratio (n=`r cohort_overview_strict$Total_Samples[5]`)
+
+**Cohorts (LOOSE):**
+
+1. First Encounter CSF (n=`r cohort_overview_loose$Total_Samples[1]`, controls=`r cohort_overview_loose$N_Controls[1]`)
+2. First Encounter Plasma (n=`r cohort_overview_loose$Total_Samples[2]`, controls=`r cohort_overview_loose$N_Controls[2]`)
+3. Longitudinal CSF (n=`r cohort_overview_loose$Total_Samples[3]`)
+4. Longitudinal Plasma (n=`r cohort_overview_loose$Total_Samples[4]`)
+5. CSF/Plasma Ratio (n=`r cohort_overview_loose$Total_Samples[5]`)
+
+**Each cohort includes:**
+
+- Full dataset (all diagnoses)
+- Substratified by disease (if n≥10)
+- RDS and CSV formats
+- Summary statistics
