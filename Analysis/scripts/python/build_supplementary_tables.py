@@ -122,10 +122,9 @@ add("ST21a", 21, "Mediator clusters: summary", summ.reset_index())
 add("ST21b", 21, "Mediator clusters: assignments (53 SOMAmers, 52 genes)", a21, "FN1 is measured by two SOMAmers (3435-53, 20064-24).")
 add("ST21c", 21, "Mediator clusters: cross-cohort agreement", s21["Cross-Cohort Validation"])
 # ST22: the two mediator networks (proteins with three or more edges), as in the September editorial supplement
-n22 = pd.read_csv(S / "Supplementary Table 22 - Network Annotation.csv")
-genes22 = set(n22["Proteins"].str.split(", ").explode())
-assert genes22 <= set(a21["Gene"]), "network protein not among the ST21 mediators"
-add("ST22", 22, "Functional network annotation of mediator protein networks", n22)
+n22 = pd.read_csv(S / "Supplementary Table 22 - Network Annotation.csv", dtype=str)   # the Word table, cell for cell
+assert set(n22["Proteins"].str.split(", ").explode()) <= set(a21["Gene"]), "network protein not among the ST21 mediators"
+T.append(("ST22", 22, "Functional network annotation of mediator protein networks", n22, ""))   # not tidied: kept as it was
 s23 = xl(23, "Pathway", None)
 add("ST23a", 23, "Pathway enrichment, positively associated mediators", s23["Positive Mediators"], "P, unadjusted Enrichr P; Q, Benjamini–Hochberg.")
 add("ST23b", 23, "Pathway enrichment, negatively associated mediators", s23["Negative Mediators"], "P, unadjusted Enrichr P; Q, Benjamini–Hochberg.")
