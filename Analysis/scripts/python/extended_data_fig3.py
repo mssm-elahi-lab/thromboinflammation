@@ -185,7 +185,8 @@ def panel_c(w, expr_df, module, out):
     ax.set_xticks([])
     ax.spines[["top", "right", "bottom"]].set_visible(False)
     n = counts = (module_colors == module).sum()
-    ax.text(0.01, 0.93, f"Thromboinflammatory module ({n} proteins)",
+    ax.set_ylim(0, ax.get_ylim()[1] * 1.22)   # headroom: the label sits above the dendrogram, not on it
+    ax.text(0.01, 0.97, f"Thromboinflammatory module ({n} proteins)",
             transform=ax.transAxes, fontsize=FS["annot"], va="top",
             bbox=dict(boxstyle="round,pad=0.3", facecolor=module, alpha=0.5, lw=0))
     # module colour strip as a single image (keeps the SVG small)
@@ -290,7 +291,7 @@ def panel_e(w, module, out):
     g = sns.clustermap(me_corr, cmap="RdBu_r", center=0, vmin=-1, vmax=1, figsize=mm(87, 80),
                        dendrogram_ratio=(0.09, 0.10), colors_ratio=0.035,
                        row_colors=strip, col_colors=strip,
-                       cbar_pos=(0.02, 0.80, 0.02, 0.14),
+                       cbar_pos=(0.015, 0.875, 0.015, 0.10),   # top-left corner, above the row dendrogram
                        xticklabels=False, yticklabels=False)
     g.ax_heatmap.tick_params(length=0)
     g.ax_heatmap.set_xlabel("Module eigengene (colour strip = module; see key)", fontsize=FS["label"])

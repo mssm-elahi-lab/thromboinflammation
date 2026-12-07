@@ -119,7 +119,8 @@ def main():
     ax.hist([y[~est], y[est]], bins=bins, stacked=True, color=[COLOR, LIGHT], edgecolor="white", linewidth=0.2,
             label=[f"Measured (n = {n_meas})", f"Estimated (n = {n_est})"])
     ax.axvline(CUTOFF, color="black", lw=LW["data"], ls=(0, (3, 2)))
-    ax.text(CUTOFF, ax.get_ylim()[1], f"{CUTOFF} cut-off ", fontsize=FS["legend"], ha="right", va="top")
+    ax.annotate(f"{CUTOFF} cut-off", xy=(CUTOFF, ax.get_ylim()[1]), xytext=(-2.5, 0), textcoords="offset points",
+                fontsize=FS["legend"], ha="right", va="top")   # clear of the dashed line
     ax.set_xlabel("AV45 SUVR", fontsize=FS["axis_label"])
     ax.set_ylabel("Participants (n)", fontsize=FS["axis_label"])
     ax.yaxis.set_major_locator(MaxNLocator(5, integer=True))

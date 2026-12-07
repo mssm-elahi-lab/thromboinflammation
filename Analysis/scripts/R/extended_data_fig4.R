@@ -62,6 +62,7 @@ umap_axes <- list(
         axis.title.x = element_text(margin = margin(t = 2)),     # 2 pt between the axis and its title
         axis.title.y = element_text(margin = margin(r = 2)),
         legend.key.size = grid::unit(5, "pt"),
+        legend.key.spacing.y = grid::unit(2.5, "pt"),   # two-line names stay with their own dot
         legend.margin = margin(0, 0, 0, 0), legend.box.spacing = grid::unit(2, "pt"))
 )
 
@@ -73,7 +74,7 @@ p_a <- ggplot(tab, aes(umap_1, umap_2, colour = cluster)) +
   scale_colour_manual(values = cl_cols, name = NULL,
                       # sentence case, long names on two lines so the legend leaves the plot its full width
                       labels = function(x) stringr::str_wrap(sub("^(\\S+ and )M", "\\1m", x), 16)) +
-  guides(colour = guide_legend(override.aes = list(size = 1.2), ncol = 1)) +
+  guides(colour = guide_legend(override.aes = list(size = 1.2), ncol = 1, byrow = TRUE)) +   # byrow: key spacing applies
   ggtitle("Cell clusters") + umap_axes
 
 # b-d: one fibrinogen chain each; expressing cells drawn last so none is hidden
