@@ -26,7 +26,7 @@ lim <- max(abs(m))                                                     # symmetr
 breaks <- seq(-2 * floor(lim / 2), 2 * floor(lim / 2), by = 2)
 minus <- function(x) sub("^-", "–", format(x, trim = TRUE))       # en dash, as the journal sets negatives
 
-CELL_MM <- c(2.75, 2.83)                                               # column and row size, as typeset
+CELL_MM <- c(3.3, 2.83)                                                # column and row size; columns widened to fill the figure row
 p <- ggplot(df, aes(gene, cell, fill = value)) +
   geom_tile() +
   scale_fill_gradientn(colours = c("#5DADE2", "white", "#F4D03F"), limits = c(-lim, lim),
@@ -48,6 +48,6 @@ p <- ggplot(df, aes(gene, cell, fill = value)) +
         legend.text = element_text(size = 5.5),
         plot.title = element_text(size = 5.5, hjust = 0.5, lineheight = 1.1, margin = margin(b = 2)))
 
-save_journal_panel(p, OUT, 180, 58, panel_mm = c(nrow(m) * CELL_MM[1], ncol(m) * CELL_MM[2]))
+save_journal_panel(p, OUT, 206, 58, panel_mm = c(nrow(m) * CELL_MM[1], ncol(m) * CELL_MM[2]))
 cat(sprintf("Fig. 4e: %d genes x %d cell types; colour scale +/-%.2f, ticks %s\n",
             nrow(m), ncol(m), lim, paste(minus(breaks), collapse = " ")))
