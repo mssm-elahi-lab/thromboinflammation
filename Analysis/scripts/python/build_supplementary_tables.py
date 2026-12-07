@@ -4,7 +4,7 @@ One sheet per table (lettered sheets where a table has parts) and an Index. Valu
 Results/Tables/Supplementary and the ADNI tables; columns get readable names, P and Q are rounded to three
 significant figures and β to three decimals. Tables 1 and 2 are formatted tables kept as a workbook
 (Supplementary Tables 1, 2 and 22.xlsx) and are copied in as they are; its ST22 sheet is a superseded placeholder
-and is skipped (ST22 is built from Supplementary Table 22 - Network Annotation.csv).
+and is skipped (ST22 is built from Supplementary Table 22 - Network Annotation.csv, the September table).
 Usage (repo root): python Analysis/scripts/python/build_supplementary_tables.py
 """
 import math, re
@@ -121,15 +121,11 @@ summ["Negative_Proteins"] = g.apply(lambda d: ", ".join(d.loc[d.Direction == "Ne
 add("ST21a", 21, "Mediator clusters: summary", summ.reset_index())
 add("ST21b", 21, "Mediator clusters: assignments (53 SOMAmers, 52 genes)", a21, "FN1 is measured by two SOMAmers (3435-53, 20064-24).")
 add("ST21c", 21, "Mediator clusters: cross-cohort agreement", s21["Cross-Cohort Validation"])
-# ST22: the two mediator networks (proteins with three or more edges), as annotated in the September editorial
-# supplement; each protein's SOMAmer, direction and ST21 cluster are added from ST21b.
+# ST22: the two mediator networks (proteins with three or more edges), as in the September editorial supplement
 n22 = pd.read_csv(S / "Supplementary Table 22 - Network Annotation.csv")
-add("ST22a", 22, "Mediator networks: summary", n22)
-p22 = (n22.assign(Gene=n22["Proteins"].str.split(", ")).explode("Gene")[["Network", "Assignment", "Gene"]]
-       .merge(a21[["Gene", "SeqID", "Cluster_Num", "Direction"]], on="Gene", how="left", validate="one_to_many"))
-assert p22["SeqID"].notna().all(), "network protein not among the ST21 mediators"
-add("ST22b", 22, "Mediator networks: proteins, with their ST21 cluster", p22.rename(columns={"Cluster_Num": "ST21 cluster"}),
-    "FN1 is measured by two SOMAmers (3435-53, 20064-24). ST21 cluster numbers as in ST21b.")
+genes22 = set(n22["Proteins"].str.split(", ").explode())
+assert genes22 <= set(a21["Gene"]), "network protein not among the ST21 mediators"
+add("ST22", 22, "Functional network annotation of mediator protein networks", n22)
 s23 = xl(23, "Pathway", None)
 add("ST23a", 23, "Pathway enrichment, positively associated mediators", s23["Positive Mediators"], "P, unadjusted Enrichr P; Q, Benjamini–Hochberg.")
 add("ST23b", 23, "Pathway enrichment, negatively associated mediators", s23["Negative Mediators"], "P, unadjusted Enrichr P; Q, Benjamini–Hochberg.")
