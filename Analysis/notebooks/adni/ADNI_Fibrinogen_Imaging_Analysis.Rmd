@@ -1,7 +1,6 @@
 ---
 title: "ADNI Fibrinogen-Imaging Analysis"
 subtitle: "CSF Fibrinogen Predicts TAU Accumulation in Amyloid-Positive Individuals"
-author: "Thromboinflammation Manuscript"
 date: "`r format(Sys.Date(), '%B %d, %Y')`"
 output:
   html_document:
@@ -312,7 +311,7 @@ tab_tau %>% kable(caption = paste0("Table ", next_tab(), ": Fibrinogen → TAU P
 ```
 
 ```{r figure-scatter-tau}
-# Figure 6A: Amyloid+ only (per manuscript specification)
+# Figure 6A: Amyloid+ only
 # Re-fit model to extract all covariate stats for annotation
 tau_6a_df <- tau_df %>% filter(Cohort == "Amyloid+")
 tau_6a_model <- lm(META_TEMPORAL_SUVR ~ Fib_z + AGE + SEX + TIME_TO_TAU, data = tau_6a_df)
@@ -485,7 +484,7 @@ tab_spearman %>% kable(caption = paste0("Table ", next_tab(), ": ADAS-Cog 13 (Sp
 ## 4.4 Visualization
 
 ```{r figure-adas-scatter, fig.width=7, fig.height=5}
-# Figure 6C: Amyloid+ only (per manuscript specification)
+# Figure 6C: Amyloid+ only
 # Re-fit model to extract all covariate stats for annotation
 adas_6c_df <- tau_df %>% filter(!is.na(ADAS13), !is.na(PTEDUCAT), Cohort == "Amyloid+")
 adas_6c_model <- lm(ADAS13 ~ Fib_z + AGE + SEX + TIME_TO_TAU + PTEDUCAT, data = adas_6c_df)
@@ -763,7 +762,7 @@ tab_tau_rate %>% dplyr::select(-Outcome) %>%
 **Interpretation**: Both methods show a **positive association** between fibrinogen and TAU accumulation rate. The **Linear Model is significant (p=0.043)** while Partial Spearman shows a trend (ρ=0.20, p=0.12). The discrepancy reflects the non-normal distribution of TAU rate (see diagnostics above). We report both results: the linear model captures the parametric effect, while Partial Spearman provides a robust non-parametric estimate. The consistent positive direction across methods supports the biological interpretation that higher fibrinogen predicts faster TAU accumulation.
 
 ```{r figure-tau-rate, fig.width=7, fig.height=5}
-# Figure 6B: Combined cohort only (per manuscript specification)
+# Figure 6B: Combined cohort only
 # Extract all covariate stats from existing model for annotation
 tau_6b_tidy <- broom::tidy(tau_lm_combined) %>% filter(term != "(Intercept)")
 tau_6b_label <- paste(
@@ -790,7 +789,7 @@ save_figure(file.path(MAIN_FIGURES_DIR, "Figure 6 - B - ADNI TAU Rate"))
 
 ---
 
-# 7. Structural Imaging & Mediator Analysis (Script 05)
+# 7. Structural Imaging & Mediator Analysis
 
 ## 7.1 Mediator PCA Computation
 
@@ -1322,7 +1321,6 @@ p_wmh_adjusted <- wmh_rate_df %>%
   theme_manuscript()
 
 print(p_wmh_adjusted)
-# WMH Rate removed from Extended Data Figure 9 (not included in manuscript)
 # save_figure(file.path(SUPP_FIGURES_DIR, "Extended Data Figure 9 - C - ADNI WMH Rate"), width = 6, height = 5)
 ```
 
@@ -1713,7 +1711,7 @@ h2h_supp_rows <- tibble(
 supp33_path <- file.path(SUPP_TABLES_DIR, "Supplementary Table 33 - ADNI Longitudinal Rates.csv")
 if (file.exists(supp33_path)) {
   supp33_existing <- read_csv(supp33_path, show_col_types = FALSE)
-  # Remove any existing H2H rows to avoid duplication on re-knit, and remove WMH Rate rows (no longer in manuscript)
+  # Remove any existing H2H rows to avoid duplication on re-knit
   supp33_existing <- supp33_existing %>% filter(!grepl("Head-to-Head|Predictor Correlation", Test), Outcome != "WMH Rate")
   supp33_updated <- bind_rows(supp33_existing, h2h_supp_rows)
 } else {
@@ -1728,7 +1726,7 @@ cat("Updated Supplementary Table 33 with H2H rows:", nrow(supp33_updated), "tota
 This section compares Fibrinogen's predictive ability across three longitudinal outcomes to demonstrate specificity.
 
 ```{r rate-comparison-summary, eval=amyloid_rate_available && wmh_rate_available}
-# Combine all rate results (WMH Rate removed from manuscript)
+# Combine all rate results
 rate_comparison <- bind_rows(
   tau_rate_results %>% filter(Test == "Linear Model (adjusted)") %>% mutate(Outcome = "TAU Rate"),
   amyloid_rate_results %>% filter(Test == "Linear Model (adjusted)") %>% mutate(Outcome = "Amyloid Rate")
@@ -1760,7 +1758,7 @@ rate_comparison %>%
 
 Screening all FreeSurfer anatomical regions; reporting ventricular volume findings.
 
-### Why Normalize by eTIV?
+### Why Normalize by eTIV
 
 Brain volumes vary substantially with head size (estimated total intracranial volume, eTIV). To isolate true tissue differences from head size variation, we normalize regional volumes by eTIV.
 
@@ -2209,7 +2207,7 @@ if (nrow(bio_df) > 0 && "PHC_Tau" %in% names(bio_df)) {
 
 ---
 
-# 8. Longitudinal Rate of Change Analyses (Script 06)
+# 8. Longitudinal Rate of Change Analyses
 
 This section examines whether baseline fibrinogen predicts the **rate of accumulation** of:
 1. CSF pTau
@@ -2246,7 +2244,7 @@ ptau_rate_data <- csf_long %>%
 
 cat("Subjects with 2+ CSF visits and ≥6mo follow-up:", nrow(ptau_rate_data), "\n")
 
-# Load full SomaLogic merged data for baseline fibrinogen (matching script 06 methodology)
+# Load full SomaLogic merged data for baseline fibrinogen
 soma_merged <- read_csv(file.path(DATA_DIR, "Expr/Spreadsheet/CSF_Somalogic7k_ADNI_Combined_merged.csv"), show_col_types = FALSE) %>%
   mutate(RID = as.character(RID))
 
@@ -2370,7 +2368,7 @@ save_figure(file.path(FIGURES_DIR, "Figure_S10b_pTau_Rate_Residuals"), width = 1
 
 ## 8.2 Partial Spearman Correlation: Fibrinogen vs pTau Rate (Combined Cohort)
 
-Following the original script 06 methodology, we use **Partial Spearman correlation** which is robust to outliers and adjusts for covariates.
+We use **Partial Spearman correlation** which is robust to outliers and adjusts for covariates.
 
 ```{r ptau-partial-spearman-combined}
 # Check if we have enough data

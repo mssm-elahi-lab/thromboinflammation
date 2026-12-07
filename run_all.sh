@@ -90,6 +90,9 @@ if stage 6; then
   else
     echo "  heatmap skipped: Data/Misc/scRNAseq/walchli_object.h5Seurat not found"
   fi
+  if [ -f "$ROOT/Results/scrnaseq/data/Fig4e_walchli_median_centered.csv" ]; then
+    (cd "$ROOT" && Rscript "$R/figure_4e.R")
+  fi
   if [ -n "${WALCHLI_RDS:-}" ]; then
     (cd "$ROOT/$R" && Rscript extended_data_fig4.R export "$WALCHLI_RDS" \
        ../../../Results/scrnaseq/data/ED4_walchli_umap_fibrinogen.csv.gz)

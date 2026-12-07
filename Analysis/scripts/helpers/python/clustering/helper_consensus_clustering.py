@@ -10,7 +10,6 @@ This module provides functions for:
 The consensus approach avoids single-cohort bias by giving equal weight
 to all cohorts when determining final cluster assignments.
 
-Author: Thromboinflammation Analysis Pipeline
 """
 
 import pandas as pd

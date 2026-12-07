@@ -7,7 +7,6 @@ This module provides functions for:
 3. Pathway enrichment visualization panels
 4. Combined multi-panel figures
 
-Author: Thromboinflammation Analysis Pipeline
 """
 
 import pandas as pd

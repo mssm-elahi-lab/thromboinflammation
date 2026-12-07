@@ -553,16 +553,6 @@ run_protein_mediation_std <- function(df, mediator_id,
 # are labeled with letters (a, b, c, etc.).
 #
 # Script Order and Manuscript Figure Assignment:
-# Script 05: Cohort Diagnostics           -> Figure 1 (a-d)
-# Script 06: Fibrinogen Comprehensive     -> Figure 2 (a-h)
-# Script 07: Mediation Validation         -> Figure 3 (a-f)
-# Script 08: Mediator Clusters            -> Figure 4 (a-d)
-# Script 09: Sensitivity (Total Protein)  -> Figure 5 (a-d)
-# Script 10: Sensitivity (PC1)            -> Figure 6 (a-d)
-# Script 11: Mediation Sensitivity        -> Figure 7 (a-c)
-# Script 12: Mass Spec Replication        -> Figure 8 (a-d)
-# Script 13: Cognitive Analysis           -> Figure 9 (a-f)
-# Script 14: Parkinson's Analysis         -> Figure 10 (a-d)
 #
 # Usage in scripts:
 #   MANUSCRIPT_FIG <- 2  # Set at top of script
@@ -573,7 +563,6 @@ run_protein_mediation_std <- function(df, mediator_id,
 #   }
 
 # Mapping from script number to manuscript figure number
-# NOTE: Script 06 (Fibrinogen Comprehensive) loads results from 07, 08, 12
 #       so it must be rendered AFTER those scripts. Its figure number reflects this.
 SCRIPT_TO_MANUSCRIPT_FIG <- c(
   "05" = 1,   # Cohort Diagnostics

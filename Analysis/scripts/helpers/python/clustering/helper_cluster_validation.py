@@ -7,7 +7,6 @@ This module provides functions for:
 3. Aligning cluster labels between cohorts
 4. Visualizing cluster stability
 
-Author: Thromboinflammation Analysis Pipeline
 """
 
 import pandas as pd

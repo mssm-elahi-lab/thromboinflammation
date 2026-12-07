@@ -1,6 +1,5 @@
 ---
 title: "GNPC Data Processing Pipeline - Multi-Matrix Analysis"
-author: "Jonah Nadelmann Keller"
 date: "`r Sys.Date()`"
 output:
   html_document:

@@ -7,8 +7,6 @@ longitudinal/repeated measures analysis using linear mixed-effects models.
 
 Compatible with the thromboinflammation project style and visualization.
 
-Author: Jonah Nadelmann Keller
-Date: 2025-12-02
 
 Usage:
 ------

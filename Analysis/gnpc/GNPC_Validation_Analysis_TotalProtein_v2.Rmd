@@ -1,7 +1,6 @@
 ---
 title: "GNPC Validation Analysis - Total Protein Sensitivity"
 subtitle: "Thromboinflammation Mediator Validation with Total Protein Adjustment and Clogg Tests"
-author: "Thromboinflammation Manuscript"
 date: "`r format(Sys.Date(), '%B %d, %Y')`"
 output:
   html_document:
@@ -323,7 +322,7 @@ cohort_summary %>% mutate(Subgroup = str_to_title(Subgroup)) %>%
 
 ---
 
-# 1. Fibrinogen Distribution (Script 06: 2.1-2.3)
+# 1. Fibrinogen Distribution
 
 ```{r figure-distribution, fig.width=8, fig.height=6}
 plot_data <- map_dfr(names(all_cohorts)[grepl("_all$", names(all_cohorts))], function(key) {
@@ -553,7 +552,7 @@ if (nrow(neuro_results) > 0) {
 
 ---
 
-# 3. Plasma Specificity (Script 06: 3.2)
+# 3. Plasma Specificity
 
 Plasma fibrinogen should show null associations with CSF neurodegeneration markers (CNS compartment specificity).
 
@@ -771,7 +770,6 @@ run_logistic_with_clogg <- function(df, outcome_var, predictor = "fibrinogen", b
 }
 
 # Run on ALL cohorts (full sample) to test vascular comorbidity associations
-# This addresses manuscript claim: "Fibrinogen showed no significant association with history of stroke or hypertension"
 all_cohort_keys <- names(all_cohorts)[grepl("_all$", names(all_cohorts))]
 med_results <- map_dfr(all_cohort_keys, function(key) {
   df <- all_cohorts[[key]]; parts <- str_split(key, "_", n = 2)[[1]]
@@ -1208,7 +1206,7 @@ if (nrow(apoe_interaction_results) > 0) {
 
 ---
 
-# 6. Longitudinal PD (Script 06: 7.2-7.3)
+# 6. Longitudinal PD
 
 In PD, baseline fibrinogen predicts SHANK3 trajectory. STMN1 (tau-related) shows no association - consistent with lack of tau accumulation in PD.
 
@@ -1398,7 +1396,7 @@ if (exists("long_pd_merged") && !is.null(long_pd_merged) && "seq_13242_134" %in%
 
 ---
 
-# 7. Mass Spec Replication (Script 06: 11.1-11.3)
+# 7. Mass Spec Replication
 
 ```{r massspec-analysis}
 # Mass spec data uses UniProt IDs: p02671 (FGA), p02675 (FGB), p02679 (FGG), q92686 (NRGN)
@@ -1683,7 +1681,7 @@ A significant Clogg p-value (< 0.05) indicates the coefficient was significantly
 
 ---
 
-# 10. CDR Analysis (Script 13: 7.1, 8.1)
+# 10. CDR Analysis
 
 CDR is an ordinal scale (0=normal, 0.5=questionable, 1=mild, 2=moderate, 3=severe). We compare multiple methods: partial Spearman correlation, ordinal regression (proportional odds), and linear regression with varying covariate adjustments.
 

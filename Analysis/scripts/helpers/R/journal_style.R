@@ -37,13 +37,13 @@ theme_journal <- function(legend_position = "top") {
     )
 }
 
-# Number in journal style: 3 significant figures; below 0.001 as m.mm x 10^-n.
+# Number in journal style: 3 significant figures; below 0.01 as m.mm x 10^-n.
 # Returns a plotmath fragment (parse = TRUE); every symbol is a quoted string so plotmath
 # keeps it in Arial instead of switching to the Symbol font.
 fmt_num_journal <- function(x) {
   if (is.na(x)) return('"NA"')
-  if (abs(x) >= 0.001) return(sprintf('"%s"', sub("^-", "\u2013", formatC(signif(x, 3), format = "fg", digits = 3, flag = "#"))))
-  e <- floor(log10(abs(x))); m <- x / 10^e
+  if (abs(x) >= 0.01) return(sprintf('"%s"', sub("^-", "\u2013", formatC(signif(x, 3), format = "fg", digits = 3, flag = "#"))))
+  x <- signif(x, 3); e <- floor(log10(abs(x))); m <- x / 10^e     # round first: 0.009996 is 1.00 x 10^-2
   sprintf('"%.2f \u00d7 10"^"%s"', m, sub("^-", "\u2212", as.character(e)))
 }
 

@@ -165,6 +165,9 @@ expr_minmax <- t(apply(log_expr, 1, function(x) {
 expr_median_centered <- t(apply(log_expr, 1, function(x) {
   x - median(x)
 }))
+# Fig. 4e is drawn from this table by figure_4e.R (genes x cell types)
+write.csv(formatC(expr_median_centered, digits = 17, format = "g"),   # full precision
+          file.path(OUTPUT_DIR, "Fig4e_walchli_median_centered.csv"), quote = FALSE)
 
 # APPROACH 3: Z-score scaling (most standard for scRNA-seq heatmaps)
 expr_zscore <- t(apply(log_expr, 1, function(x) {

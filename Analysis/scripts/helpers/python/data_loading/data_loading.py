@@ -5,8 +5,6 @@ Standardized CSF Biomarker Data Processing Pipeline
 This module provides a standardized pipeline for processing cerebrospinal fluid (CSF) 
 biomarker data from multiple cohorts including UCSF, WashU, ADNI, and GNPC.
 
-Author: [Your Name]
-Date: [Current Date]
 """
 
 import pandas as pd

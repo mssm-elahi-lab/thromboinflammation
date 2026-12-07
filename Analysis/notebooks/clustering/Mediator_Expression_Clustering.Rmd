@@ -1,7 +1,6 @@
 ---
 title: "Expression-Based Hierarchical Clustering of Validated Mediators"
 subtitle: "Clustering all validated protein mediators based on expression patterns across cohorts"
-author: "Thromboinflammation Analysis"
 date: "`r format(Sys.Date(), '%B %d, %Y')`"
 output:
   html_document:
@@ -573,7 +572,7 @@ for (c_num in sort(unique(cluster_results$Cluster_Num))) {
 ```
 
 ```{r define-cluster-names}
-# RELABEL CLUSTERS TO MATCH MANUSCRIPT BIOLOGICAL THEMES
+# CLUSTER LABELS USED IN THE PAPER
 # Manuscript references:
 #   - Cluster 2: Synaptic (C1QL1, SLITRK5, SYT11)
 #   - Cluster 3: Vascular (NOTCH3, FN1, FLT4, ATF6, B4GALT1)
@@ -691,8 +690,8 @@ plot(hc, labels = gene_labels, hang = -1, cex = 0.6,
 
 # Add cluster color rectangles at the bottom
 cluster_colors_ordered <- sapply(ordered_genes, function(g) CLUSTER_COLORS[[as.character(gene_to_cluster_raw[[g]])]])
-direction_colors_ordered <- sapply(ordered_genes, function(g) {
-  dir <- get_direction(g)
+direction_colors_ordered <- sapply(ordered_seqids, function(s) {
+  dir <- get_direction(s)
   if (dir == "Positive") "#2E7D32" else if (dir == "Negative") "#C62828" else "#808080"
 })
 ```
@@ -961,8 +960,8 @@ summary_data <- cluster_results %>%
     N_Positive = sum(Direction == "Positive"),
     N_Negative = sum(Direction == "Negative"),
     Mean_Effect = round(mean(Effect_Size), 4),
-    Positive_Proteins = paste(Gene[Direction == "Positive"], collapse = ", "),
-    Negative_Proteins = paste(Gene[Direction == "Negative"], collapse = ", "),
+    Positive_Proteins = paste(unique(sub("_[0-9]+$", "", Gene[Direction == "Positive"])), collapse = ", "),  # FN1_1 -> FN1
+    Negative_Proteins = paste(unique(sub("_[0-9]+$", "", Gene[Direction == "Negative"])), collapse = ", "),
     .groups = "drop"
   ) %>%
   mutate(
@@ -982,7 +981,8 @@ writeData(wb, "Cluster Summary", summary_data)
 
 # Sheet 2: Full cluster assignments with conservation scores
 cluster_export <- cluster_results %>%
-  mutate(Conservation_Score = conservation_scores[Gene]) %>%
+  mutate(Conservation_Score = conservation_scores[Gene],
+         Gene = sub("_[0-9]+$", "", Gene)) %>%  # gene symbol; FN1's two SOMAmers differ by SeqID
   select(Gene, SeqID, Cluster_Num, Cluster_Name, Direction, Effect_Size, Conservation_Score) %>%
   arrange(Cluster_Num, Gene)
 addWorksheet(wb, "Cluster Assignments")

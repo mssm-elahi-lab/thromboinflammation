@@ -148,9 +148,9 @@ def _to_superscript(s: str) -> str:
 
 
 def _journal_q(q: float) -> str:
-    """Journal number style: 3 significant figures; below 0.001 as
+    """Journal number style: 3 significant figures; below 0.01 as
     'm.mm × 10$^{-n}$' (mathtext superscript in Arial, true minus)."""
-    if q >= 0.001:
+    if q >= 0.01:
         return f'{q:#.3g}' if q < 1 else f'{q:.3f}'   # '#' keeps trailing zeros: 0.0190
     mantissa, exp = f'{q:.2e}'.split('e')
     return f'{mantissa} × 10$^{{{int(exp)}}}$'.replace('-', '−')

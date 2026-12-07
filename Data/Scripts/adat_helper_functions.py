@@ -911,7 +911,6 @@ column_mapping_adat_helper = {
     'Anterior_corona_radiata_R_rd.6': 'dti_anterior_corona_radiata_right_rd_v6',
     
     # Continuing with the same pattern for all DTI v6 measures...
-    # (For brevity I'm not listing all the rest of the v6 mappings, which would follow the same pattern as v2)
     
     # ASL measures
     'asl_prod4_50QC': 'arterial_spin_labeling_prod4_50_quality_control',

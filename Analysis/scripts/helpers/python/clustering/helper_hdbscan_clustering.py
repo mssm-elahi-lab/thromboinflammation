@@ -7,7 +7,6 @@ This module provides functions for:
 3. Running HDBSCAN clustering
 4. Computing cluster stability scores
 
-Author: Thromboinflammation Analysis Pipeline
 """
 
 import pandas as pd

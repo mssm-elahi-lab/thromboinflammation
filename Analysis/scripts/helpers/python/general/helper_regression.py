@@ -631,7 +631,7 @@ def plot_regression(df: pd.DataFrame,
                           edgecolors='darkred', linewidth=2, zorder=5)
         else:
             # For adjusted plots, highlighting is more complex since indices may have changed
-            # Skip highlighting for adjusted plots or implement more sophisticated mapping
+            # Skip highlighting for adjusted plots
             pass
             
         sns.regplot(x=x_plot, y=y_plot, scatter=False, ax=ax, color=color_dict[analysis]["rgb"],

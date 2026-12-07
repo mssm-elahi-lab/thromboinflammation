@@ -39,6 +39,7 @@ plt.rcParams.update({"svg.fonttype": "none", "axes.titlepad": 2, "axes.labelpad"
 
 ST20 = REPO / "Results/Tables/Supplementary/Supplementary Table 20 - Comprehensive Mediation Results.xlsx"
 DICT = REPO / "Data/Expr/Pickle/CSF_Somalogic7k_Typical_UCSF_expr/CSF_Somalogic7k_Typical_UCSF_expr_columns.pkl"
+SOMAMER_NO = {"20064-24": "1", "3435-53": "2"}   # FN1's two SOMAmers, numbered as in Fig. 4a: FN1 (1), FN1 (2)
 COHORTS = {  # ST20 column prefix -> tick label (cohort names as in the main figures)
     "Discovery": "Aging\nDiscovery",
     "Validation-WashU": "Knight-ADRC\nvalidation",
@@ -64,7 +65,8 @@ def panel_a(st20, out):
     cols = [f"{c}_Percent_Mediation" for c in COHORTS]
     d = st20[["SOMAmer_SeqId", "Gene"] + cols].copy()
     dup = d["Gene"].duplicated(keep=False)
-    d["label"] = np.where(dup, d["Gene"] + " (" + d["SOMAmer_SeqId"].astype(str) + ")", d["Gene"])
+    assert set(d.loc[dup, "SOMAmer_SeqId"].astype(str)) == set(SOMAMER_NO), "duplicated genes changed - stop"
+    d["label"] = np.where(dup, d["Gene"] + " (" + d["SOMAmer_SeqId"].astype(str).map(SOMAMER_NO) + ")", d["Gene"])
     d = d.sort_values(cols[0], ascending=True)          # sorted by the discovery cohort
     mat = d.set_index("label")[cols].to_numpy(float)
     n = len(d)
